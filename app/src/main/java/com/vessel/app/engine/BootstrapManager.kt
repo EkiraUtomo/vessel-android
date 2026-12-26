@@ -120,6 +120,7 @@ class BootstrapManager(
                 if (tarball.exists()) tarball.delete()
                 updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.DONE, "Extracted")
             } else {
+                writeResolvConf(File(archRootfsDir, "etc/resolv.conf"))
                 updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.DONE, "Already present")
                 updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.DONE, "Already extracted")
             }
@@ -321,6 +322,11 @@ class BootstrapManager(
 
     private fun writeResolvConf(dest: File) {
         dest.parentFile?.mkdirs()
+        try {
+            Os.unlink(dest.absolutePath)
+        } catch (_: Exception) {
+            if (dest.exists()) dest.delete()
+        }
         dest.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
     }
 
