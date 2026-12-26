@@ -1,10 +1,10 @@
 package com.vessel.app.model
 
 enum class BootstrapStepId {
-    BOOTSTRAP,
-    PROOT_DISTRO,
-    ARCH_LINUX,
-    VERIFY
+    VERIFY_PROOT,
+    DOWNLOAD_ROOTFS,
+    EXTRACT_ROOTFS,
+    VERIFY_ARCH
 }
 
 enum class StepStatus {
@@ -43,10 +43,10 @@ data class BootstrapState(
 
     companion object {
         fun defaultSteps(): List<BootstrapStep> = listOf(
-            BootstrapStep(BootstrapStepId.BOOTSTRAP, "Bootstrap runtime"),
-            BootstrapStep(BootstrapStepId.PROOT_DISTRO, "Install proot-distro"),
-            BootstrapStep(BootstrapStepId.ARCH_LINUX, "Install Arch Linux"),
-            BootstrapStep(BootstrapStepId.VERIFY, "Verify login and bash")
+            BootstrapStep(BootstrapStepId.VERIFY_PROOT, "Verify proot runtime"),
+            BootstrapStep(BootstrapStepId.DOWNLOAD_ROOTFS, "Download Arch Linux rootfs"),
+            BootstrapStep(BootstrapStepId.EXTRACT_ROOTFS, "Extract Arch Linux rootfs"),
+            BootstrapStep(BootstrapStepId.VERIFY_ARCH, "Verify Arch Linux bash")
         )
     }
 }

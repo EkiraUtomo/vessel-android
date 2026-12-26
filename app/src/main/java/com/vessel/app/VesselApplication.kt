@@ -2,6 +2,7 @@ package com.vessel.app
 
 import android.app.Application
 import com.vessel.app.data.CoreManager
+import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.data.SavedValuesStore
 import com.vessel.app.engine.BootstrapManager
 import com.vessel.app.engine.EngineController
@@ -9,6 +10,9 @@ import com.vessel.app.engine.EngineProcess
 
 class VesselApplication : Application() {
     lateinit var savedValuesStore: SavedValuesStore
+        private set
+
+    lateinit var networkInfoProvider: NetworkInfoProvider
         private set
 
     lateinit var coreManager: CoreManager
@@ -26,8 +30,9 @@ class VesselApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         savedValuesStore = SavedValuesStore(this)
+        networkInfoProvider = NetworkInfoProvider(this)
         coreManager = CoreManager(this)
-        bootstrapManager = BootstrapManager(this)
+        bootstrapManager = BootstrapManager(this, networkInfoProvider)
         engineProcess = EngineProcess(this, coreManager, bootstrapManager)
         engineController = EngineController(this, engineProcess)
     }

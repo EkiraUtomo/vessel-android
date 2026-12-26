@@ -11,6 +11,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.vessel.app.data.CoreManager
+import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.data.SavedValuesStore
 import com.vessel.app.engine.BootstrapManager
 import com.vessel.app.engine.EngineController
@@ -52,6 +53,7 @@ object Routes {
 @Composable
 fun VesselNavHost(
     savedValuesStore: SavedValuesStore,
+    networkInfoProvider: NetworkInfoProvider,
     coreManager: CoreManager,
     bootstrapManager: BootstrapManager,
     engineController: EngineController
@@ -98,6 +100,7 @@ fun VesselNavHost(
             HomeScreen(
                 bootstrapState = bootstrapState,
                 coreInfo = coreInfo,
+                networkInfoProvider = networkInfoProvider,
                 onUploadCore = { uri -> coreManager.importFromUri(uri) },
                 onOpenSetup = { navController.navigate(Routes.BOOTSTRAP) },
                 onAutoValue = {

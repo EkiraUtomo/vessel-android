@@ -2,8 +2,8 @@ package com.vessel.app.engine
 
 import android.content.Context
 import android.system.Os
+import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.model.BootstrapState
-import com.vessel.app.model.BootstrapStep
 import com.vessel.app.model.BootstrapStepId
 import com.vessel.app.model.StepStatus
 import kotlinx.coroutines.Dispatchers
@@ -12,30 +12,38 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.ZipInputStream
 
-class BootstrapManager(private val context: Context) {
+class BootstrapManager(
+    private val context: Context,
+    private val networkInfoProvider: NetworkInfoProvider
+) {
 
     private val nativeLibDir: String
         get() = context.applicationInfo.nativeLibraryDir
 
-    val prefixDir: File
-        get() = File(context.filesDir, "usr")
+    val prootBin: File
+        get() = File(nativeLibDir, "libproot.so")
 
-    val homeDir: File
-        get() = File(context.filesDir, "home")
+    val prootLoader: File
+        get() = File(nativeLibDir, "libproot-loader.so")
+
+    val prootLoader32: File
+        get() = File(nativeLibDir, "libproot-loader32.so")
 
     val prootTmpDir: File
         get() = File(context.cacheDir, "proot_tmp")
 
     val archRootfsDir: File
-        get() = File(prefixDir, "var/lib/proot-distro/installed-rootfs/archlinux")
+        get() = File(context.filesDir, "rootfs/archlinux")
 
     private val markerFile: File
         get() = File(File(context.filesDir, ".vessel"), "bootstrap_ready")
@@ -44,10 +52,10 @@ class BootstrapManager(private val context: Context) {
     val state: StateFlow<BootstrapState> = _state.asStateFlow()
 
     val isReady: Boolean
-        get() = markerFile.exists()
+        get() = markerFile.exists() && isArchEnvironmentAvailable()
 
     private fun loadInitialState(): BootstrapState {
-        return if (markerFile.exists()) {
+        return if (markerFile.exists() && isArchEnvironmentAvailable()) {
             BootstrapState(
                 isComplete = true,
                 running = false,
@@ -60,9 +68,8 @@ class BootstrapManager(private val context: Context) {
     }
 
     fun isArchEnvironmentAvailable(): Boolean {
-        val prootDistroBin = File(prefixDir, "bin/proot-distro")
-        val archBash = File(archRootfsDir, "bin/bash")
-        return prootDistroBin.exists() && archBash.exists()
+        val archBash = File(archRootfsDir, "usr/bin/bash")
+        return prootBin.exists() && archBash.exists()
     }
 
     suspend fun runSetup() = withContext(Dispatchers.IO) {
@@ -76,34 +83,51 @@ class BootstrapManager(private val context: Context) {
         )
 
         try {
-            // Step 1: Bootstrap runtime
-            updateStep(BootstrapStepId.BOOTSTRAP, StepStatus.RUNNING, "Checking runtime files…")
+            // Step 1: Verify native proot runtime in nativeLibraryDir (SELinux executable)
+            updateStep(BootstrapStepId.VERIFY_PROOT, StepStatus.RUNNING, "Checking native proot…")
             ensureDirs()
-            if (!File(prefixDir, "bin/bash").exists()) {
-                updateStep(BootstrapStepId.BOOTSTRAP, StepStatus.RUNNING, "Downloading bootstrap…")
-                downloadAndExtractBootstrap()
-                writeResolvConf(File(prefixDir, "etc/resolv.conf"))
+            if (!prootBin.exists() || !prootLoader.exists()) {
+                throw IllegalStateException("Native proot runtime missing in app libraries")
             }
-            updateStep(BootstrapStepId.BOOTSTRAP, StepStatus.DONE, "Runtime ready")
+            updateStep(BootstrapStepId.VERIFY_PROOT, StepStatus.DONE, "proot runtime ready")
 
-            // Step 2: Install proot-distro
-            updateStep(BootstrapStepId.PROOT_DISTRO, StepStatus.RUNNING, "Preparing proot-distro…")
-            if (!File(prefixDir, "bin/proot-distro").exists()) {
-                installProotDistro()
+            val tarball = File(context.cacheDir, "archlinux-aarch64.tar.gz")
+            val archBash = File(archRootfsDir, "usr/bin/bash")
+
+            if (!archBash.exists()) {
+                // Step 2: Download Arch Linux ARM rootfs
+                updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, "Downloading rootfs…")
+                downloadWithProgress(ARCH_ROOTFS_URL, tarball) { downloadedMb, totalMb ->
+                    val detail = if (totalMb > 0) {
+                        "Downloading: $downloadedMb / $totalMb MB"
+                    } else {
+                        "Downloading: $downloadedMb MB"
+                    }
+                    updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, detail)
+                }
+                updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.DONE, "Download complete")
+
+                // Step 3: Extract tar.gz in pure Kotlin/Java (no filesDir exec -> no error=13)
+                updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.RUNNING, "Extracting Arch Linux…")
+                if (archRootfsDir.exists()) {
+                    archRootfsDir.deleteRecursively()
+                }
+                archRootfsDir.mkdirs()
+                extractTarGz(tarball, archRootfsDir) { count ->
+                    updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.RUNNING, "Extracted $count entries…")
+                }
+                writeResolvConf(File(archRootfsDir, "etc/resolv.conf"))
+                if (tarball.exists()) tarball.delete()
+                updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.DONE, "Extracted")
+            } else {
+                updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.DONE, "Already present")
+                updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.DONE, "Already extracted")
             }
-            updateStep(BootstrapStepId.PROOT_DISTRO, StepStatus.DONE, "proot-distro installed")
 
-            // Step 3: Install Arch Linux
-            updateStep(BootstrapStepId.ARCH_LINUX, StepStatus.RUNNING, "Installing Arch Linux…")
-            if (!File(archRootfsDir, "bin/bash").exists()) {
-                installArchLinux()
-            }
-            updateStep(BootstrapStepId.ARCH_LINUX, StepStatus.DONE, "Arch Linux installed")
-
-            // Step 4: Verify login & bash
-            updateStep(BootstrapStepId.VERIFY, StepStatus.RUNNING, "Verifying Arch Linux login…")
+            // Step 4: Verify proot + Arch Linux bash
+            updateStep(BootstrapStepId.VERIFY_ARCH, StepStatus.RUNNING, "Verifying Arch Linux bash…")
             verifyArchLogin()
-            updateStep(BootstrapStepId.VERIFY, StepStatus.DONE, "Verified")
+            updateStep(BootstrapStepId.VERIFY_ARCH, StepStatus.DONE, "Verified")
 
             markerFile.parentFile?.mkdirs()
             markerFile.writeText("ready\n")
@@ -135,44 +159,86 @@ class BootstrapManager(private val context: Context) {
     }
 
     private fun ensureDirs() {
-        prefixDir.mkdirs()
-        homeDir.mkdirs()
         prootTmpDir.mkdirs()
         File(context.cacheDir, "metrics").mkdirs()
         File(context.filesDir, "core").mkdirs()
+        File(context.filesDir, "rootfs").mkdirs()
     }
 
-    private fun baseEnv(): MutableMap<String, String> {
+    private fun prootEnv(): MutableMap<String, String> {
+        val net = networkInfoProvider.getSnapshot()
         val env = mutableMapOf<String, String>()
-        env["HOME"] = homeDir.absolutePath
-        env["PREFIX"] = prefixDir.absolutePath
+        env["HOME"] = context.filesDir.absolutePath
         env["TMPDIR"] = context.cacheDir.absolutePath
         env["PROOT_TMP_DIR"] = prootTmpDir.absolutePath
-        env["PATH"] = "${prefixDir.absolutePath}/bin:$nativeLibDir:/system/bin:/system/xbin"
-        env["LD_LIBRARY_PATH"] = "${prefixDir.absolutePath}/lib:$nativeLibDir"
+        env["PROOT_NO_SECCOMP"] = "1"
+        env["LD_LIBRARY_PATH"] = nativeLibDir
+        env["PATH"] = "$nativeLibDir:/system/bin:/system/xbin"
         env["TERM"] = "dumb"
-        val loader = File(nativeLibDir, "libproot-loader.so")
-        if (loader.exists()) {
-            env["PROOT_LOADER"] = loader.absolutePath
+        if (prootLoader.exists()) {
+            env["PROOT_LOADER"] = prootLoader.absolutePath
         }
+        if (prootLoader32.exists()) {
+            env["PROOT_LOADER_32"] = prootLoader32.absolutePath
+        }
+        if (net.wifiIp.isNotBlank()) {
+            env["VESSEL_WIFI_IP"] = net.wifiIp
+        }
+        env["VESSEL_NET_TYPE"] = net.networkType
         return env
     }
 
-    private fun downloadFile(urlString: String, dest: File) {
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "Vessel/1.0")
-        }
-        try {
+    private fun downloadWithProgress(
+        urlString: String,
+        dest: File,
+        onProgress: (downloadedMb: Long, totalMb: Long) -> Unit
+    ) {
+        var currentUrl = urlString
+        var redirects = 0
+        var conn: HttpURLConnection
+        while (true) {
+            conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 60_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (compatible; Vessel/1.0)")
+            }
             val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308) && redirects < 5) {
+                val next = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (next.isNullOrBlank()) throw IllegalStateException("Empty redirect location")
+                currentUrl = URL(URL(currentUrl), next).toString()
+                redirects++
+                continue
+            }
             if (code !in 200..299) {
+                conn.disconnect()
                 throw IllegalStateException("Download failed (HTTP $code)")
             }
+            break
+        }
+
+        try {
+            val totalBytes = conn.contentLengthLong
+            val totalMb = if (totalBytes > 0) totalBytes / (1024L * 1024L) else -1L
+            var downloaded = 0L
+            var lastReportedMb = -1L
+            val buffer = ByteArray(64 * 1024)
+
             conn.inputStream.use { input ->
                 FileOutputStream(dest).use { output ->
-                    input.copyTo(output)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        val mb = downloaded / (1024L * 1024L)
+                        if (mb != lastReportedMb) {
+                            lastReportedMb = mb
+                            onProgress(mb, totalMb)
+                        }
+                    }
                 }
             }
         } finally {
@@ -180,54 +246,76 @@ class BootstrapManager(private val context: Context) {
         }
     }
 
-    private fun downloadAndExtractBootstrap() {
-        val zipFile = File(context.cacheDir, "bootstrap-aarch64.zip")
-        try {
-            downloadFile(TERMUX_BOOTSTRAP_URL, zipFile)
-            val symlinks = mutableListOf<Pair<String, String>>()
+    private fun extractTarGz(
+        tarball: File,
+        destDir: File,
+        onProgress: (entryCount: Int) -> Unit
+    ) {
+        val canonicalRoot = destDir.canonicalPath
+        var count = 0
 
-            ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    val name = entry.name
-                    if (name == "SYMLINKS.txt") {
-                        val content = zis.readBytes().toString(Charsets.UTF_8)
-                        content.lineSequence().forEach { line ->
-                            val parts = line.split("←")
-                            if (parts.size == 2) {
-                                symlinks.add(parts[0].trim() to parts[1].trim())
+        BufferedInputStream(tarball.inputStream(), 64 * 1024).use { bis ->
+            GzipCompressorInputStream(bis).use { gzis ->
+                TarArchiveInputStream(gzis).use { tis ->
+                    var entry = tis.nextEntry
+                    while (entry != null) {
+                        val cleanName = entry.name.removePrefix("./").trimStart('/')
+                        if (cleanName.isNotEmpty() && !cleanName.contains("..")) {
+                            val outFile = File(destDir, cleanName)
+                            val outPath = outFile.canonicalPath
+                            if (outPath.startsWith(canonicalRoot)) {
+                                when {
+                                    entry.isDirectory -> {
+                                        outFile.mkdirs()
+                                    }
+                                    entry.isSymbolicLink -> {
+                                        outFile.parentFile?.mkdirs()
+                                        if (outFile.exists()) outFile.delete()
+                                        try {
+                                            Os.symlink(entry.linkName, outFile.absolutePath)
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                    entry.isLink -> {
+                                        outFile.parentFile?.mkdirs()
+                                        val linkTarget = File(destDir, entry.linkName.removePrefix("./").trimStart('/'))
+                                        if (outFile.exists()) outFile.delete()
+                                        try {
+                                            Os.link(linkTarget.absolutePath, outFile.absolutePath)
+                                        } catch (_: Exception) {
+                                            try {
+                                                if (linkTarget.exists()) linkTarget.copyTo(outFile, overwrite = true)
+                                            } catch (_: Exception) {
+                                            }
+                                        }
+                                    }
+                                    entry.isFile -> {
+                                        outFile.parentFile?.mkdirs()
+                                        FileOutputStream(outFile).use { out ->
+                                            tis.copyTo(out, 64 * 1024)
+                                        }
+                                        try {
+                                            val mode = entry.mode and 0b111111111
+                                            if (mode != 0) {
+                                                Os.chmod(outFile.absolutePath, mode)
+                                            }
+                                        } catch (_: Exception) {
+                                            if ((entry.mode and 0b001001001) != 0) {
+                                                outFile.setExecutable(true, false)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        val outFile = File(prefixDir, name)
-                        if (entry.isDirectory) {
-                            outFile.mkdirs()
-                        } else {
-                            outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { out ->
-                                zis.copyTo(out)
-                            }
-                            if (name.startsWith("bin/") || name.startsWith("libexec/")) {
-                                outFile.setExecutable(true, false)
-                            }
+                        count++
+                        if (count % 500 == 0) {
+                            onProgress(count)
                         }
+                        entry = tis.nextEntry
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
                 }
             }
-
-            for ((target, linkPath) in symlinks) {
-                val linkFile = File(prefixDir, linkPath)
-                try {
-                    linkFile.parentFile?.mkdirs()
-                    if (linkFile.exists()) linkFile.delete()
-                    Os.symlink(target, linkFile.absolutePath)
-                } catch (_: Exception) {
-                }
-            }
-        } finally {
-            if (zipFile.exists()) zipFile.delete()
         }
     }
 
@@ -236,41 +324,40 @@ class BootstrapManager(private val context: Context) {
         dest.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
     }
 
-    private fun runPrefixCommand(vararg cmd: String): Int {
-        val pb = ProcessBuilder(*cmd).redirectErrorStream(true)
-        pb.environment().putAll(baseEnv())
+    private fun verifyArchLogin() {
+        val cmd = listOf(
+            prootBin.absolutePath,
+            "-0",
+            "-r", archRootfsDir.absolutePath,
+            "-b", "/dev",
+            "-b", "/proc",
+            "-b", "/sys",
+            "-w", "/root",
+            "/usr/bin/env", "-i",
+            "HOME=/root",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
+            "TERM=dumb",
+            "/usr/bin/bash", "-c", "exit 0"
+        )
+        val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+        pb.environment().putAll(prootEnv())
         val proc = pb.start()
+        val lastLine = StringBuilder()
         BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-            while (reader.readLine() != null) {
-                // Keep UI headless; discard raw stdout/stderr
+            var line = reader.readLine()
+            while (line != null) {
+                lastLine.clear()
+                lastLine.append(line)
+                line = reader.readLine()
             }
         }
-        return proc.waitFor()
-    }
-
-    private fun installProotDistro() {
-        val bash = File(prefixDir, "bin/bash").absolutePath
-        val code = runPrefixCommand(bash, "-c", "pkg update -y && pkg install -y proot proot-distro")
+        val code = proc.waitFor()
         if (code != 0) {
-            throw IllegalStateException("proot-distro install exited with code $code")
-        }
-    }
-
-    private fun installArchLinux() {
-        val prootDistro = File(prefixDir, "bin/proot-distro").absolutePath
-        val code = runPrefixCommand(prootDistro, "install", "archlinux")
-        if (code != 0) {
-            throw IllegalStateException("Arch Linux install exited with code $code")
-        }
-        val archResolv = File(archRootfsDir, "etc/resolv.conf")
-        writeResolvConf(archResolv)
-    }
-
-    private fun verifyArchLogin() {
-        val prootDistro = File(prefixDir, "bin/proot-distro").absolutePath
-        val code = runPrefixCommand(prootDistro, "login", "archlinux", "--", "bash", "-c", "exit 0")
-        if (code != 0) {
-            throw IllegalStateException("Arch Linux verification exited with code $code")
+            val detail = lastLine.toString().take(120)
+            throw IllegalStateException(
+                if (detail.isNotBlank()) "Arch verify failed ($code): $detail"
+                else "Arch verify failed (exit $code)"
+            )
         }
     }
 
@@ -279,7 +366,8 @@ class BootstrapManager(private val context: Context) {
         metricDir: File,
         args: List<String>
     ): Pair<List<String>, Map<String, String>> {
-        val env = baseEnv()
+        val env = prootEnv()
+        val wifiIp = env["VESSEL_WIFI_IP"].orEmpty()
 
         if (isArchEnvironmentAvailable()) {
             val mappedArgs = mutableListOf<String>()
@@ -295,15 +383,23 @@ class BootstrapManager(private val context: Context) {
                 }
             }
 
-            val prootDistro = File(prefixDir, "bin/proot-distro").absolutePath
             val cmd = mutableListOf(
-                prootDistro,
-                "login",
-                "archlinux",
-                "--bind", "${coreScriptFile.parentFile?.absolutePath}:/root/core",
-                "--bind", "${metricDir.absolutePath}:/tmp/metrics",
-                "--",
-                "bash",
+                prootBin.absolutePath,
+                "-0",
+                "-r", archRootfsDir.absolutePath,
+                "-b", "/dev",
+                "-b", "/proc",
+                "-b", "/sys",
+                "-b", "${coreScriptFile.parentFile?.absolutePath}:/root/core",
+                "-b", "${metricDir.absolutePath}:/tmp/metrics",
+                "-w", "/root",
+                "/usr/bin/env", "-i",
+                "HOME=/root",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
+                "TERM=dumb",
+                "VESSEL_WIFI_IP=$wifiIp",
+                "VESSEL_NET_TYPE=${env["VESSEL_NET_TYPE"].orEmpty()}",
+                "/usr/bin/bash",
                 "/root/core/${coreScriptFile.name}"
             ).apply {
                 addAll(mappedArgs)
@@ -311,18 +407,14 @@ class BootstrapManager(private val context: Context) {
             return cmd to env
         }
 
-        // Fallback to native libbash.so or prefix bash if Arch is not set up yet
         val bashBin = when {
             File(nativeLibDir, "libbash.so").exists() -> File(nativeLibDir, "libbash.so").absolutePath
-            File(prefixDir, "bin/bash").exists() -> File(prefixDir, "bin/bash").absolutePath
             else -> "/system/bin/sh"
         }
 
         val cmd = mutableListOf(bashBin, coreScriptFile.absolutePath).apply {
             addAll(args)
         }
-        env["HOME"] = context.filesDir.absolutePath
-        env["TMPDIR"] = context.cacheDir.absolutePath
         return cmd to env
     }
 
@@ -339,7 +431,7 @@ class BootstrapManager(private val context: Context) {
     }
 
     companion object {
-        private const val TERMUX_BOOTSTRAP_URL =
-            "https://github.com/termux/termux-packages/releases/latest/download/bootstrap-aarch64.zip"
+        private const val ARCH_ROOTFS_URL =
+            "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
     }
 }

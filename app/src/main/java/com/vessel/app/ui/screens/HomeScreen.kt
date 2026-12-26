@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Wifi
@@ -29,6 +30,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
@@ -39,14 +41,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.model.BootstrapState
 import com.vessel.app.model.CoreFileInfo
 import com.vessel.app.ui.components.StatusDot
@@ -58,6 +64,7 @@ import kotlinx.coroutines.launch
 fun HomeScreen(
     bootstrapState: BootstrapState,
     coreInfo: CoreFileInfo,
+    networkInfoProvider: NetworkInfoProvider,
     onUploadCore: (Uri) -> Result<CoreFileInfo>,
     onOpenSetup: () -> Unit,
     onAutoValue: () -> Unit,
@@ -70,6 +77,7 @@ fun HomeScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val pulseAlpha = rememberPulseAlpha()
+    var netSnapshot by remember { mutableStateOf(networkInfoProvider.getSnapshot()) }
 
     val corePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -133,6 +141,30 @@ fun HomeScreen(
                         }
                         TextButton(onClick = onOpenSetup) {
                             Text(if (bootstrapState.isComplete) "Status" else "Setup")
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = netSnapshot.networkType,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = netSnapshot.wifiIp.ifBlank { "—" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        IconButton(onClick = { netSnapshot = networkInfoProvider.getSnapshot() }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh network")
                         }
                     }
 
