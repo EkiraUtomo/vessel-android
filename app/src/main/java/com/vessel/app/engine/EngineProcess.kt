@@ -1,6 +1,7 @@
 package com.vessel.app.engine
 
 import android.content.Context
+import com.vessel.app.data.CoreManager
 import com.vessel.app.model.CliEvent
 import com.vessel.app.model.InstanceMetric
 import kotlinx.coroutines.Dispatchers
@@ -71,13 +72,14 @@ data class PolledMetrics(
     val instanceMetrics: List<InstanceMetric>
 )
 
-class EngineProcess(private val context: Context) {
-
-    private val nativeLibDir: String
-        get() = context.applicationInfo.nativeLibraryDir
+class EngineProcess(
+    private val context: Context,
+    private val coreManager: CoreManager,
+    private val bootstrapManager: BootstrapManager
+) {
 
     val coreScriptFile: File
-        get() = File(File(context.filesDir, "core"), "core.sh")
+        get() = coreManager.coreScriptFile
 
     val metricDir: File
         get() = File(context.cacheDir, "metrics")
@@ -86,23 +88,7 @@ class EngineProcess(private val context: Context) {
     private var activeProcess: Process? = null
 
     fun ensureCoreScriptCopied() {
-        val coreDir = File(context.filesDir, "core")
-        if (!coreDir.exists()) {
-            coreDir.mkdirs()
-        }
-        val dest = coreScriptFile
-        if (!dest.exists()) {
-            try {
-                context.assets.open("core/core.sh").use { input ->
-                    dest.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                dest.setExecutable(true)
-            } catch (_: Exception) {
-                // Developer supplies assets/core/core.sh
-            }
-        }
+        coreManager.ensureAssetFallback()
     }
 
     fun clearMetricDir() {
@@ -119,17 +105,14 @@ class EngineProcess(private val context: Context) {
             metricDir.mkdirs()
         }
 
-        val command = mutableListOf(
-            "/system/bin/sh",
-            coreScriptFile.absolutePath
-        ).apply {
-            addAll(args)
-        }
+        val (command, env) = bootstrapManager.buildCoreCommand(
+            coreScriptFile = coreScriptFile,
+            metricDir = metricDir,
+            args = args
+        )
 
         val process = ProcessBuilder(command).apply {
-            environment()["HOME"] = context.filesDir.absolutePath
-            environment()["PATH"] = "$nativeLibDir:/system/bin:/system/xbin"
-            environment()["TMPDIR"] = context.cacheDir.absolutePath
+            environment().putAll(env)
         }.redirectErrorStream(false).start()
 
         activeProcess = process

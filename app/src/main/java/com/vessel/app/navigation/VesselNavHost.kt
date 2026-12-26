@@ -4,15 +4,19 @@ import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.vessel.app.data.CoreManager
 import com.vessel.app.data.SavedValuesStore
+import com.vessel.app.engine.BootstrapManager
 import com.vessel.app.engine.EngineController
 import com.vessel.app.model.SessionMode
 import com.vessel.app.ui.screens.AutoSetupScreen
+import com.vessel.app.ui.screens.BootstrapScreen
 import com.vessel.app.ui.screens.CustomScreen
 import com.vessel.app.ui.screens.FetchScreen
 import com.vessel.app.ui.screens.HomeScreen
@@ -23,9 +27,11 @@ import com.vessel.app.ui.screens.SavedPickerScreen
 import com.vessel.app.ui.screens.SessionConfigScreen
 import com.vessel.app.ui.screens.SplashScreen
 import com.vessel.app.ui.screens.WatcherScreen
+import kotlinx.coroutines.launch
 
 object Routes {
     const val SPLASH = "splash"
+    const val BOOTSTRAP = "bootstrap"
     const val HOME = "home"
     const val FETCH = "fetch"
     const val SAVED_PICKER = "saved_picker"
@@ -46,11 +52,16 @@ object Routes {
 @Composable
 fun VesselNavHost(
     savedValuesStore: SavedValuesStore,
+    coreManager: CoreManager,
+    bootstrapManager: BootstrapManager,
     engineController: EngineController
 ) {
     val navController = rememberNavController()
+    val scope = rememberCoroutineScope()
     val cliState by engineController.state.collectAsState()
     val savedItems by savedValuesStore.items.collectAsState()
+    val bootstrapState by bootstrapManager.state.collectAsState()
+    val coreInfo by coreManager.info.collectAsState()
 
     NavHost(
         navController = navController,
@@ -59,8 +70,25 @@ fun VesselNavHost(
         composable(Routes.SPLASH) {
             SplashScreen(
                 onReady = {
-                    navController.navigate(Routes.HOME) {
+                    val next = if (bootstrapManager.isReady) Routes.HOME else Routes.BOOTSTRAP
+                    navController.navigate(next) {
                         popUpTo(Routes.SPLASH) { inclusive = true }
+                    }
+                }
+            )
+        }
+
+        composable(Routes.BOOTSTRAP) {
+            BootstrapScreen(
+                state = bootstrapState,
+                onStartSetup = {
+                    scope.launch {
+                        bootstrapManager.runSetup()
+                    }
+                },
+                onContinue = {
+                    navController.navigate(Routes.HOME) {
+                        popUpTo(Routes.BOOTSTRAP) { inclusive = true }
                     }
                 }
             )
@@ -68,6 +96,10 @@ fun VesselNavHost(
 
         composable(Routes.HOME) {
             HomeScreen(
+                bootstrapState = bootstrapState,
+                coreInfo = coreInfo,
+                onUploadCore = { uri -> coreManager.importFromUri(uri) },
+                onOpenSetup = { navController.navigate(Routes.BOOTSTRAP) },
                 onAutoValue = {
                     engineController.resetFetch()
                     navController.navigate(Routes.FETCH)
@@ -145,12 +177,8 @@ fun VesselNavHost(
             WatcherScreen(
                 watcherState = cliState.watcher,
                 onStart = { engineController.launchWatch() },
-                onStop = {
-                    engineController.stopService()
-                },
-                onExitHome = {
-                    navController.popBackStack(Routes.HOME, inclusive = false)
-                }
+                onStop = { engineController.stopService() },
+                onExitHome = { navController.popBackStack(Routes.HOME, inclusive = false) }
             )
         }
 
@@ -216,9 +244,7 @@ fun VesselNavHost(
         composable(Routes.RESULT) {
             ResultScreen(
                 sessionState = cliState.session,
-                onDone = {
-                    navController.popBackStack(Routes.HOME, inclusive = false)
-                },
+                onDone = { navController.popBackStack(Routes.HOME, inclusive = false) },
                 onRunAgain = {
                     val mode = cliState.session.mode
                     val target = cliState.session.target

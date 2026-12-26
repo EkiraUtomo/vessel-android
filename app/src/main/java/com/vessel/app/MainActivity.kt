@@ -26,6 +26,8 @@ class MainActivity : ComponentActivity() {
             VesselTheme {
                 VesselApp(
                     savedValuesStore = app.savedValuesStore,
+                    coreManager = app.coreManager,
+                    bootstrapManager = app.bootstrapManager,
                     engineController = app.engineController
                 )
             }
