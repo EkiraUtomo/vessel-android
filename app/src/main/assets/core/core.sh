@@ -46,16 +46,30 @@ set_profile() {
 # ---- helpers ------------------------------------------------------------
 
 http_get() {
-  if command -v wget >/dev/null 2>&1; then
-    wget -qO- --timeout=5 "$1" 2>/dev/null
-  elif command -v curl >/dev/null 2>&1; then
-    curl -s --max-time 5 "$1" 2>/dev/null
+  local url host path resp
+  url="${1#http://}"
+  url="${url#https://}"
+  host="${url%%/*}"
+  path="/${url#*/}"
+  if [ "$path" = "/$url" ] || [ -z "$path" ] || [ "$path" = "/" ]; then
+    path="/"
   fi
+  host="${host%%:*}"
+  resp=$(printf 'GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: NetPulse\r\nConnection: close\r\n\r\n' \
+    "$path" "$host" | nc -w 5 "$host" 80 2>/dev/null | tr -d '\r')
+  printf '%s' "$resp" | sed '1,/^$/d'
 }
 
 get_public_ip() {
-  http_get "http://icanhazip.com" | tr -d '\r\n' \
-    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1
+  local ip url
+  for url in "http://api.ipify.org" "http://ipinfo.io/ip" "http://icanhazip.com"; do
+    ip=$(http_get "$url" | tr -d '\r\n' \
+      | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+    if [ -n "$ip" ]; then
+      printf '%s' "$ip"
+      return
+    fi
+  done
 }
 
 get_location_json() {
