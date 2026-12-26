@@ -14,6 +14,7 @@ import com.vessel.app.model.SessionState
 import com.vessel.app.model.WatcherRecord
 import com.vessel.app.model.WatcherState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -36,32 +39,49 @@ class EngineController(
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun startFetch() {
-        _state.update {
-            it.copy(
-                fetch = FetchState(phase = FetchPhase.FETCHING),
-                activeCommand = "fetch"
-            )
-        }
-        scope.launch {
-            var gotEvent = false
-            val exitCode = engineProcess.runOneShot(
-                listOf("auto", "--metric-dir", engineProcess.metricDir.absolutePath)
-            ) { event ->
-                if (event is CliEvent.Value || event is CliEvent.ValueFail) {
-                    gotEvent = true
-                }
-                dispatchEvent(event, timeFormat.format(Date()))
-            }
-            if (!gotEvent && exitCode != 0) {
-                _state.update {
-                    it.copy(
-                        fetch = FetchState(phase = FetchPhase.FAILED, errorReason = "exit $exitCode"),
-                        lastExitCode = exitCode
-                    )
-                }
-            }
+    _state.update {
+        it.copy(
+            fetch = FetchState(phase = FetchPhase.FETCHING),
+            activeCommand = "fetch"
+        )
+    }
+    scope.launch {
+        val ip = fetchPublicIp()
+        if (ip != null) {
+            dispatchEvent(CliEvent.Value(ip), timeFormat.format(Date()))
+        } else {
+            dispatchEvent(CliEvent.ValueFail("no network"), timeFormat.format(Date()))
         }
     }
+}
+
+private suspend fun fetchPublicIp(): String? = withContext(Dispatchers.IO) {
+    val endpoints = listOf(
+        "https://api.ipify.org",
+        "https://ipinfo.io/ip",
+        "https://icanhazip.com"
+    )
+    for (url in endpoints) {
+        try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                requestMethod = "GET"
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                    if (body.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+                        return@withContext body
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) { }
+    }
+    null
+}
 
     fun resetFetch() {
         _state.update { it.copy(fetch = FetchState()) }
