@@ -13,6 +13,7 @@ import androidx.navigation.navArgument
 import com.vessel.app.data.CoreManager
 import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.data.SavedValuesStore
+import com.vessel.app.data.StorageConfig
 import com.vessel.app.engine.BootstrapManager
 import com.vessel.app.engine.EngineController
 import com.vessel.app.engine.EngineService
@@ -54,6 +55,7 @@ object Routes {
 fun VesselNavHost(
     savedValuesStore: SavedValuesStore,
     networkInfoProvider: NetworkInfoProvider,
+    storageConfig: StorageConfig,
     coreManager: CoreManager,
     bootstrapManager: BootstrapManager,
     engineController: EngineController
@@ -63,6 +65,7 @@ fun VesselNavHost(
     val cliState by engineController.state.collectAsState()
     val savedItems by savedValuesStore.items.collectAsState()
     val bootstrapState by bootstrapManager.state.collectAsState()
+    val storageSettings by storageConfig.settings.collectAsState()
     val coreInfo by coreManager.info.collectAsState()
 
     NavHost(
@@ -83,9 +86,10 @@ fun VesselNavHost(
         composable(Routes.BOOTSTRAP) {
             BootstrapScreen(
                 state = bootstrapState,
-                onStartSetup = {
-                    EngineService.startBootstrap(context)
-                },
+                storageSettings = storageSettings,
+                onSelectAppStorage = { storageConfig.setAppInternal() },
+                onSelectExternalFolder = { uri -> storageConfig.setExternalFromTreeUri(uri) },
+                onStartSetup = { EngineService.startBootstrap(context) },
                 onContinue = {
                     navController.navigate(Routes.HOME) {
                         popUpTo(Routes.BOOTSTRAP) { inclusive = true }
@@ -97,8 +101,12 @@ fun VesselNavHost(
         composable(Routes.HOME) {
             HomeScreen(
                 bootstrapState = bootstrapState,
+                storageSettings = storageSettings,
                 coreInfo = coreInfo,
                 networkInfoProvider = networkInfoProvider,
+                onSaveIp = { name, ip -> savedValuesStore.save(name, ip) },
+                onSelectAppStorage = { storageConfig.setAppInternal() },
+                onSelectExternalFolder = { uri -> storageConfig.setExternalFromTreeUri(uri) },
                 onUploadCore = { uri -> coreManager.importFromUri(uri) },
                 onOpenSetup = { navController.navigate(Routes.BOOTSTRAP) },
                 onAutoValue = {

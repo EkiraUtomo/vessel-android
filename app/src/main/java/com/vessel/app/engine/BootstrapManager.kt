@@ -3,6 +3,8 @@ package com.vessel.app.engine
 import android.content.Context
 import android.system.Os
 import com.vessel.app.data.NetworkInfoProvider
+import com.vessel.app.data.StorageConfig
+import com.vessel.app.data.StorageMode
 import com.vessel.app.model.BootstrapState
 import com.vessel.app.model.BootstrapStepId
 import com.vessel.app.model.StepStatus
@@ -24,7 +26,8 @@ import java.net.URL
 
 class BootstrapManager(
     private val context: Context,
-    private val networkInfoProvider: NetworkInfoProvider
+    private val networkInfoProvider: NetworkInfoProvider,
+    private val storageConfig: StorageConfig
 ) {
 
     private val nativeLibDir: String
@@ -43,7 +46,7 @@ class BootstrapManager(
         get() = File(context.cacheDir, "proot_tmp")
 
     val archRootfsDir: File
-        get() = File(context.filesDir, "rootfs/archlinux")
+        get() = storageConfig.rootfsDir()
 
     private val markerFile: File
         get() = File(File(context.filesDir, ".vessel"), "bootstrap_ready")
@@ -91,23 +94,34 @@ class BootstrapManager(
             }
             updateStep(BootstrapStepId.VERIFY_PROOT, StepStatus.DONE, "proot runtime ready")
 
-            val tarball = File(context.cacheDir, "archlinux-aarch64.tar.gz")
+            val tarball = storageConfig.archiveFile()
+            tarball.parentFile?.mkdirs()
             val archBash = File(archRootfsDir, "usr/bin/bash")
+            val keepArchive = storageConfig.current.mode == StorageMode.EXTERNAL_FOLDER
 
             if (!archBash.exists()) {
-                // Step 2: Download Arch Linux ARM rootfs
-                updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, "Downloading rootfs…")
-                downloadWithProgress(ARCH_ROOTFS_URL, tarball) { downloadedMb, totalMb ->
-                    val detail = if (totalMb > 0) {
-                        "Downloading: $downloadedMb / $totalMb MB"
-                    } else {
-                        "Downloading: $downloadedMb MB"
+                // Step 2: Download Arch Linux ARM rootfs (or reuse cached external archive)
+                if (tarball.exists() && tarball.length() > 100L * 1024L * 1024L) {
+                    val mb = tarball.length() / (1024L * 1024L)
+                    updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.DONE, "Reused cached archive ($mb MB)")
+                } else {
+                    updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, "Downloading rootfs…")
+                    downloadWithProgress(ARCH_ROOTFS_URL, tarball) { downloadedMb, totalMb ->
+                        val detail = if (totalMb > 0) {
+                            "Downloading: $downloadedMb / $totalMb MB"
+                        } else {
+                            "Downloading: $downloadedMb MB"
+                        }
+                        updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, detail)
                     }
-                    updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, detail)
+                    updateStep(
+                        BootstrapStepId.DOWNLOAD_ROOTFS,
+                        StepStatus.DONE,
+                        if (keepArchive) "Saved to external folder" else "Download complete"
+                    )
                 }
-                updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.DONE, "Download complete")
 
-                // Step 3: Extract tar.gz in pure Kotlin/Java (no filesDir exec -> no error=13)
+                // Step 3: Extract tar.gz in pure Kotlin/Java (ext4 filesDir preserves symlinks & modes)
                 updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.RUNNING, "Extracting Arch Linux…")
                 if (archRootfsDir.exists()) {
                     archRootfsDir.deleteRecursively()
@@ -117,7 +131,9 @@ class BootstrapManager(
                     updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.RUNNING, "Extracted $count entries…")
                 }
                 writeResolvConf(File(archRootfsDir, "etc/resolv.conf"))
-                if (tarball.exists()) tarball.delete()
+                if (!keepArchive && tarball.exists()) {
+                    tarball.delete()
+                }
                 updateStep(BootstrapStepId.EXTRACT_ROOTFS, StepStatus.DONE, "Extracted")
             } else {
                 writeResolvConf(File(archRootfsDir, "etc/resolv.conf"))
@@ -164,6 +180,7 @@ class BootstrapManager(
         File(context.cacheDir, "metrics").mkdirs()
         File(context.filesDir, "core").mkdirs()
         File(context.filesDir, "rootfs").mkdirs()
+        storageConfig.backupDir()?.mkdirs()
     }
 
     private fun prootEnv(): MutableMap<String, String> {
@@ -266,40 +283,33 @@ class BootstrapManager(
                             val outPath = outFile.canonicalPath
                             if (outPath.startsWith(canonicalRoot)) {
                                 when {
-                                    entry.isDirectory -> {
-                                        outFile.mkdirs()
-                                    }
+                                    entry.isDirectory -> outFile.mkdirs()
                                     entry.isSymbolicLink -> {
                                         outFile.parentFile?.mkdirs()
-                                        if (outFile.exists()) outFile.delete()
-                                        try {
-                                            Os.symlink(entry.linkName, outFile.absolutePath)
-                                        } catch (_: Exception) {
-                                        }
+                                        try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
+                                        try { Os.symlink(entry.linkName, outFile.absolutePath) } catch (_: Exception) {}
                                     }
                                     entry.isLink -> {
                                         outFile.parentFile?.mkdirs()
                                         val linkTarget = File(destDir, entry.linkName.removePrefix("./").trimStart('/'))
-                                        if (outFile.exists()) outFile.delete()
+                                        try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
                                         try {
                                             Os.link(linkTarget.absolutePath, outFile.absolutePath)
                                         } catch (_: Exception) {
                                             try {
                                                 if (linkTarget.exists()) linkTarget.copyTo(outFile, overwrite = true)
-                                            } catch (_: Exception) {
-                                            }
+                                            } catch (_: Exception) {}
                                         }
                                     }
                                     entry.isFile -> {
                                         outFile.parentFile?.mkdirs()
+                                        try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
                                         FileOutputStream(outFile).use { out ->
                                             tis.copyTo(out, 64 * 1024)
                                         }
                                         try {
                                             val mode = entry.mode and 0b111111111
-                                            if (mode != 0) {
-                                                Os.chmod(outFile.absolutePath, mode)
-                                            }
+                                            if (mode != 0) Os.chmod(outFile.absolutePath, mode)
                                         } catch (_: Exception) {
                                             if ((entry.mode and 0b001001001) != 0) {
                                                 outFile.setExecutable(true, false)
@@ -310,9 +320,7 @@ class BootstrapManager(
                             }
                         }
                         count++
-                        if (count % 500 == 0) {
-                            onProgress(count)
-                        }
+                        if (count % 500 == 0) onProgress(count)
                         entry = tis.nextEntry
                     }
                 }
@@ -374,6 +382,7 @@ class BootstrapManager(
     ): Pair<List<String>, Map<String, String>> {
         val env = prootEnv()
         val wifiIp = env["VESSEL_WIFI_IP"].orEmpty()
+        val externalBackup = storageConfig.backupDir()
 
         if (isArchEnvironmentAvailable()) {
             val mappedArgs = mutableListOf<String>()
@@ -397,19 +406,27 @@ class BootstrapManager(
                 "-b", "/proc",
                 "-b", "/sys",
                 "-b", "${coreScriptFile.parentFile?.absolutePath}:/root/core",
-                "-b", "${metricDir.absolutePath}:/tmp/metrics",
-                "-w", "/root",
-                "/usr/bin/env", "-i",
-                "HOME=/root",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
-                "TERM=dumb",
-                "VESSEL_WIFI_IP=$wifiIp",
-                "VESSEL_NET_TYPE=${env["VESSEL_NET_TYPE"].orEmpty()}",
-                "/usr/bin/bash",
-                "/root/core/${coreScriptFile.name}"
-            ).apply {
-                addAll(mappedArgs)
+                "-b", "${metricDir.absolutePath}:/tmp/metrics"
+            )
+            if (externalBackup != null) {
+                cmd.add("-b")
+                cmd.add("${externalBackup.absolutePath}:/root/data")
             }
+            cmd.addAll(
+                listOf(
+                    "-w", "/root",
+                    "/usr/bin/env", "-i",
+                    "HOME=/root",
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
+                    "TERM=dumb",
+                    "VESSEL_WIFI_IP=$wifiIp",
+                    "VESSEL_NET_TYPE=${env["VESSEL_NET_TYPE"].orEmpty()}",
+                    "VESSEL_DATA_DIR=/root/data",
+                    "/usr/bin/bash",
+                    "/root/core/${coreScriptFile.name}"
+                )
+            )
+            cmd.addAll(mappedArgs)
             return cmd to env
         }
 

@@ -32,6 +32,7 @@ class MainActivity : ComponentActivity() {
                 VesselApp(
                     savedValuesStore = app.savedValuesStore,
                     networkInfoProvider = app.networkInfoProvider,
+                    storageConfig = app.storageConfig,
                     coreManager = app.coreManager,
                     bootstrapManager = app.bootstrapManager,
                     engineController = app.engineController
