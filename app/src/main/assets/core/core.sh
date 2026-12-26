@@ -50,13 +50,13 @@ http_get() {
   url="${1#http://}"
   url="${url#https://}"
   host="${url%%/*}"
+  host="${host%%:*}"
   path="/${url#*/}"
   if [ "$path" = "/$url" ] || [ -z "$path" ] || [ "$path" = "/" ]; then
     path="/"
   fi
-  host="${host%%:*}"
   resp=$(printf 'GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: NetPulse\r\nConnection: close\r\n\r\n' \
-    "$path" "$host" | nc -w 5 "$host" 80 2>/dev/null | tr -d '\r')
+    "$path" "$host" | timeout 5 nc "$host" 80 2>/dev/null | tr -d '\r')
   printf '%s' "$resp" | sed '1,/^$/d'
 }
 
