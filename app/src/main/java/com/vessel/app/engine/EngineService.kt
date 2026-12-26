@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.vessel.app.MainActivity
 import com.vessel.app.VesselApplication
@@ -22,6 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedReader
@@ -36,6 +38,9 @@ class EngineService : Service() {
     private lateinit var engineProcess: EngineProcess
     private var runnerJob: Job? = null
     private var metricPollerJob: Job? = null
+    private var bootstrapJob: Job? = null
+    private var bootstrapProgressJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var currentStartTimeMillis: Long = 0L
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -48,6 +53,9 @@ class EngineService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_BOOTSTRAP -> {
+                startBootstrapSetup()
+            }
             ACTION_RUN -> {
                 val target = intent.getStringExtra(EXTRA_TARGET).orEmpty()
                 val instances = intent.getIntExtra(EXTRA_INSTANCES, 1)
@@ -64,11 +72,48 @@ class EngineService : Service() {
             }
             ACTION_STOP -> {
                 stopCurrentWork()
+                releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun startBootstrapSetup() {
+        if (bootstrapJob?.isActive == true) return
+        stopCurrentWork()
+
+        val bootstrapManager = (application as VesselApplication).bootstrapManager
+        acquireWakeLock()
+        startForegroundCompat(
+            contentText = "Starting setup…",
+            progress = 0,
+            maxProgress = 100
+        )
+
+        bootstrapProgressJob = scope.launch {
+            bootstrapManager.state.collectLatest { state ->
+                val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
+                updateNotification(
+                    contentText = state.currentMessage,
+                    progress = if (state.running) pct else null,
+                    maxProgress = 100
+                )
+            }
+        }
+
+        bootstrapJob = scope.launch {
+            try {
+                bootstrapManager.runSetup()
+            } finally {
+                bootstrapProgressJob?.cancel()
+                bootstrapProgressJob = null
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
     private fun startSession(target: String, instances: Int, profile: SessionProfile) {
@@ -239,7 +284,28 @@ class EngineService : Service() {
         }
     }
 
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vessel:bootstrap").apply {
+            setReferenceCounted(false)
+            acquire(30 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
     private fun stopCurrentWork() {
+        bootstrapProgressJob?.cancel()
+        bootstrapProgressJob = null
+        bootstrapJob?.cancel()
+        bootstrapJob = null
         metricPollerJob?.cancel()
         metricPollerJob = null
         val job = runnerJob
@@ -248,8 +314,12 @@ class EngineService : Service() {
         job?.cancel()
     }
 
-    private fun startForegroundCompat(contentText: String) {
-        val notification = buildNotification(contentText)
+    private fun startForegroundCompat(
+        contentText: String,
+        progress: Int? = null,
+        maxProgress: Int = 100
+    ) {
+        val notification = buildNotification(contentText, progress, maxProgress)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -261,12 +331,20 @@ class EngineService : Service() {
         }
     }
 
-    private fun updateNotification(contentText: String) {
+    private fun updateNotification(
+        contentText: String,
+        progress: Int? = null,
+        maxProgress: Int = 100
+    ) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(contentText))
+        manager.notify(NOTIFICATION_ID, buildNotification(contentText, progress, maxProgress))
     }
 
-    private fun buildNotification(contentText: String): Notification {
+    private fun buildNotification(
+        contentText: String,
+        progress: Int? = null,
+        maxProgress: Int = 100
+    ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -287,7 +365,7 @@ class EngineService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setContentTitle("Vessel")
             .setContentText(contentText)
@@ -295,7 +373,12 @@ class EngineService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openPendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
-            .build()
+
+        if (progress != null) {
+            builder.setProgress(maxProgress, progress, false)
+        }
+
+        return builder.build()
     }
 
     private fun createNotificationChannel() {
@@ -310,6 +393,7 @@ class EngineService : Service() {
 
     override fun onDestroy() {
         stopCurrentWork()
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }
@@ -320,6 +404,7 @@ class EngineService : Service() {
         const val CHANNEL_ID = "vessel_engine_channel"
         const val NOTIFICATION_ID = 1001
 
+        const val ACTION_BOOTSTRAP = "com.vessel.app.ACTION_BOOTSTRAP"
         const val ACTION_RUN = "com.vessel.app.ACTION_RUN"
         const val ACTION_AUTO = "com.vessel.app.ACTION_AUTO"
         const val ACTION_WATCH = "com.vessel.app.ACTION_WATCH"
@@ -328,6 +413,13 @@ class EngineService : Service() {
         const val EXTRA_TARGET = "extra_target"
         const val EXTRA_INSTANCES = "extra_instances"
         const val EXTRA_PROFILE = "extra_profile"
+
+        fun startBootstrap(context: Context) {
+            val intent = Intent(context, EngineService::class.java).apply {
+                action = ACTION_BOOTSTRAP
+            }
+            context.startForegroundService(intent)
+        }
 
         fun startRun(context: Context, target: String, instances: Int, profile: SessionProfile) {
             val intent = Intent(context, EngineService::class.java).apply {

@@ -82,17 +82,10 @@ fun BootstrapScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            if (state.running) {
-                LinearProgressIndicator(
-                    progress = { state.progress },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            } else {
-                LinearProgressIndicator(
-                    progress = { if (state.isComplete) 1f else state.progress },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
+            LinearProgressIndicator(
+                progress = { if (state.isComplete) 1f else state.progress },
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Text(
                 text = state.currentMessage,
@@ -103,6 +96,14 @@ fun BootstrapScreen(
                     MaterialTheme.colorScheme.onSurface
                 }
             )
+
+            if (state.running) {
+                Text(
+                    text = "You can leave the app while setup runs in the background.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -170,7 +171,6 @@ fun BootstrapScreen(
                 if (!state.isComplete) {
                     TextButton(
                         onClick = onContinue,
-                        enabled = !state.running,
                         modifier = if (state.errorMessage != null) Modifier else Modifier.fillMaxWidth()
                     ) {
                         Text("Continue to app")

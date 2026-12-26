@@ -4,7 +4,7 @@ import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -15,6 +15,7 @@ import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.data.SavedValuesStore
 import com.vessel.app.engine.BootstrapManager
 import com.vessel.app.engine.EngineController
+import com.vessel.app.engine.EngineService
 import com.vessel.app.model.SessionMode
 import com.vessel.app.ui.screens.AutoSetupScreen
 import com.vessel.app.ui.screens.BootstrapScreen
@@ -28,7 +29,6 @@ import com.vessel.app.ui.screens.SavedPickerScreen
 import com.vessel.app.ui.screens.SessionConfigScreen
 import com.vessel.app.ui.screens.SplashScreen
 import com.vessel.app.ui.screens.WatcherScreen
-import kotlinx.coroutines.launch
 
 object Routes {
     const val SPLASH = "splash"
@@ -59,7 +59,7 @@ fun VesselNavHost(
     engineController: EngineController
 ) {
     val navController = rememberNavController()
-    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val cliState by engineController.state.collectAsState()
     val savedItems by savedValuesStore.items.collectAsState()
     val bootstrapState by bootstrapManager.state.collectAsState()
@@ -84,9 +84,7 @@ fun VesselNavHost(
             BootstrapScreen(
                 state = bootstrapState,
                 onStartSetup = {
-                    scope.launch {
-                        bootstrapManager.runSetup()
-                    }
+                    EngineService.startBootstrap(context)
                 },
                 onContinue = {
                     navController.navigate(Routes.HOME) {
