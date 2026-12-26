@@ -120,7 +120,7 @@ class EngineProcess(private val context: Context) {
         }
 
         val command = mutableListOf(
-            "$nativeLibDir/libbash.so",
+            "/system/bin/sh",
             coreScriptFile.absolutePath
         ).apply {
             addAll(args)
