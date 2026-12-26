@@ -323,7 +323,7 @@ class BootstrapManager(
     private fun writeResolvConf(dest: File) {
         dest.parentFile?.mkdirs()
         try {
-            Os.unlink(dest.absolutePath)
+            Os.remove(dest.absolutePath)
         } catch (_: Exception) {
             if (dest.exists()) dest.delete()
         }
