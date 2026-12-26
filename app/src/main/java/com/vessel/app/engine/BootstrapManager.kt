@@ -72,9 +72,15 @@ class BootstrapManager(
         }
     }
 
+    private fun hasGuestDynamicLinker(): Boolean {
+        val libLd = File(archRootfsDir, "lib/ld-linux-aarch64.so.1")
+        val usrLibLd = File(archRootfsDir, "usr/lib/ld-linux-aarch64.so.1")
+        return libLd.exists() || usrLibLd.exists()
+    }
+
     fun isArchEnvironmentAvailable(): Boolean {
         val archBash = File(archRootfsDir, "usr/bin/bash")
-        return prootBin.exists() && archBash.exists()
+        return prootBin.exists() && archBash.exists() && hasGuestDynamicLinker()
     }
 
     suspend fun runSetup() = withContext(Dispatchers.IO) {
@@ -101,7 +107,7 @@ class BootstrapManager(
             val archBash = File(archRootfsDir, "usr/bin/bash")
             val keepArchive = storageConfig.current.mode == StorageMode.EXTERNAL_FOLDER
 
-            if (!archBash.exists()) {
+            if (!archBash.exists() || !hasGuestDynamicLinker()) {
                 // Step 2: Download Arch Linux ARM rootfs with HTTP Range resume
                 if (tarball.exists() && tarball.length() > 100L * 1024L * 1024L) {
                     val mb = tarball.length() / (1024L * 1024L)
@@ -323,7 +329,9 @@ class BootstrapManager(
         destDir: File,
         onProgress: (entryCount: Int) -> Unit
     ) {
-        val canonicalRoot = destDir.canonicalPath
+        val rootPath = destDir.toPath().toAbsolutePath().normalize()
+        val pendingSymlinks = mutableListOf<Pair<String, File>>()
+        val pendingHardlinks = mutableListOf<Pair<File, File>>()
         var count = 0
 
         BufferedInputStream(tarball.inputStream(), 64 * 1024).use { bis ->
@@ -332,27 +340,18 @@ class BootstrapManager(
                     var entry = tis.nextEntry
                     while (entry != null) {
                         val cleanName = entry.name.removePrefix("./").trimStart('/')
-                        if (cleanName.isNotEmpty() && !cleanName.contains("..")) {
-                            val outFile = File(destDir, cleanName)
-                            val outPath = outFile.canonicalPath
-                            if (outPath.startsWith(canonicalRoot)) {
+                        if (cleanName.isNotEmpty() && !cleanName.split('/').any { it == ".." }) {
+                            val outPath = rootPath.resolve(cleanName).normalize()
+                            if (outPath.startsWith(rootPath)) {
+                                val outFile = outPath.toFile()
                                 when {
                                     entry.isDirectory -> outFile.mkdirs()
-                                    entry.isSymbolicLink -> {
-                                        outFile.parentFile?.mkdirs()
-                                        try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
-                                        try { Os.symlink(entry.linkName, outFile.absolutePath) } catch (_: Exception) {}
-                                    }
+                                    entry.isSymbolicLink -> pendingSymlinks.add(entry.linkName to outFile)
                                     entry.isLink -> {
-                                        outFile.parentFile?.mkdirs()
-                                        val linkTarget = File(destDir, entry.linkName.removePrefix("./").trimStart('/'))
-                                        try { Os.remove(outFile.absolutePath) } catch (_: Exception) {}
-                                        try {
-                                            Os.link(linkTarget.absolutePath, outFile.absolutePath)
-                                        } catch (_: Exception) {
-                                            try {
-                                                if (linkTarget.exists()) linkTarget.copyTo(outFile, overwrite = true)
-                                            } catch (_: Exception) {}
+                                        val targetClean = entry.linkName.removePrefix("./").trimStart('/')
+                                        val targetPath = rootPath.resolve(targetClean).normalize()
+                                        if (targetPath.startsWith(rootPath)) {
+                                            pendingHardlinks.add(targetPath.toFile() to outFile)
                                         }
                                     }
                                     entry.isFile -> {
@@ -379,6 +378,26 @@ class BootstrapManager(
                     }
                 }
             }
+        }
+
+        for ((target, linkFile) in pendingHardlinks) {
+            try {
+                linkFile.parentFile?.mkdirs()
+                try { Os.remove(linkFile.absolutePath) } catch (_: Exception) {}
+                Os.link(target.absolutePath, linkFile.absolutePath)
+            } catch (_: Exception) {
+                try {
+                    if (target.exists()) target.copyTo(linkFile, overwrite = true)
+                } catch (_: Exception) {}
+            }
+        }
+
+        for ((target, linkFile) in pendingSymlinks) {
+            try {
+                linkFile.parentFile?.mkdirs()
+                try { Os.remove(linkFile.absolutePath) } catch (_: Exception) {}
+                Os.symlink(target, linkFile.absolutePath)
+            } catch (_: Exception) {}
         }
     }
 
