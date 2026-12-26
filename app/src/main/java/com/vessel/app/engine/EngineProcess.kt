@@ -1,6 +1,7 @@
 package com.vessel.app.engine
 
 import android.content.Context
+import android.os.Process as AndroidProcess
 import com.vessel.app.data.CoreManager
 import com.vessel.app.model.CliEvent
 import com.vessel.app.model.InstanceMetric
@@ -165,18 +166,118 @@ class EngineProcess(
     fun stopActiveProcess() {
         val process = activeProcess ?: return
         activeProcess = null
+
+        val rootPid = extractPid(process)
+        val descendants = if (rootPid != null) collectDescendantPids(rootPid) else emptyList()
+        val allPids = if (rootPid != null) descendants.reversed() + rootPid else emptyList()
+
+        // 1. SIGTERM all descendants and parent
+        for (pid in allPids) {
+            try {
+                AndroidProcess.sendSignal(pid, 15)
+            } catch (_: Exception) {
+            }
+        }
         try {
             process.destroy()
-            val exited = process.waitFor(2, TimeUnit.SECONDS)
-            if (!exited) {
-                process.destroyForcibly()
-            }
         } catch (_: Exception) {
+        }
+
+        // 2. Wait up to 1.5s for clean exit
+        val exited = try {
+            process.waitFor(1500, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            false
+        }
+
+        // 3. SIGKILL any surviving descendants and parent
+        if (!exited || allPids.any { isPidAlive(it) }) {
+            val survivors = if (rootPid != null) (collectDescendantPids(rootPid) + allPids).distinct() else emptyList()
+            for (pid in survivors.reversed()) {
+                try {
+                    AndroidProcess.sendSignal(pid, 9)
+                } catch (_: Exception) {
+                }
+            }
             try {
                 process.destroyForcibly()
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun extractPid(process: Process): Int? {
+        return try {
+            val field = process.javaClass.getDeclaredField("pid").apply { isAccessible = true }
+            (field.get(process) as? Int)?.takeIf { it > 0 }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun collectDescendantPids(rootPid: Int): List<Int> {
+        val result = mutableListOf<Int>()
+        val queue = ArrayDeque<Int>()
+        queue.add(rootPid)
+        val visited = mutableSetOf(rootPid)
+
+        while (queue.isNotEmpty()) {
+            val parent = queue.removeFirst()
+            val children = readChildPids(parent)
+            for (child in children) {
+                if (visited.add(child)) {
+                    result.add(child)
+                    queue.add(child)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun readChildPids(parentPid: Int): List<Int> {
+        val children = mutableSetOf<Int>()
+        // Fast path via /proc/<pid>/task/<tid>/children
+        try {
+            val taskDir = File("/proc/$parentPid/task")
+            taskDir.listFiles()?.forEach { tidDir ->
+                val f = File(tidDir, "children")
+                if (f.canRead()) {
+                    f.readText().trim().split(Regex("\\s+")).forEach { token ->
+                        token.toIntOrNull()?.let { children.add(it) }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (children.isNotEmpty()) return children.toList()
+
+        // Fallback scanning /proc/*/stat for matching ppid
+        try {
+            val procDir = File("/proc")
+            procDir.listFiles()?.forEach { entry ->
+                val pid = entry.name.toIntOrNull() ?: return@forEach
+                val statFile = File(entry, "stat")
+                if (!statFile.canRead()) return@forEach
+                try {
+                    val stat = statFile.readText()
+                    val rparen = stat.lastIndexOf(')')
+                    if (rparen > 0 && rparen + 2 < stat.length) {
+                        val fields = stat.substring(rparen + 2).trim().split(Regex("\\s+"))
+                        val ppid = fields.getOrNull(1)?.toIntOrNull()
+                        if (ppid == parentPid) {
+                            children.add(pid)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return children.toList()
+    }
+
+    private fun isPidAlive(pid: Int): Boolean {
+        return File("/proc/$pid").exists()
     }
 
     fun pollMetricDir(startTimeMillis: Long, expectedInstances: Int, expectedStreams: Int): PolledMetrics {

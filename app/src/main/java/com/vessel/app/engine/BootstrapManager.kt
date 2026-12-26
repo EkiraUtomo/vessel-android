@@ -9,6 +9,7 @@ import com.vessel.app.model.BootstrapState
 import com.vessel.app.model.BootstrapStepId
 import com.vessel.app.model.StepStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +21,7 @@ import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -100,17 +102,18 @@ class BootstrapManager(
             val keepArchive = storageConfig.current.mode == StorageMode.EXTERNAL_FOLDER
 
             if (!archBash.exists()) {
-                // Step 2: Download Arch Linux ARM rootfs (or reuse cached external archive)
+                // Step 2: Download Arch Linux ARM rootfs with HTTP Range resume
                 if (tarball.exists() && tarball.length() > 100L * 1024L * 1024L) {
                     val mb = tarball.length() / (1024L * 1024L)
                     updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.DONE, "Reused cached archive ($mb MB)")
                 } else {
-                    updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, "Downloading rootfs…")
-                    downloadWithProgress(ARCH_ROOTFS_URL, tarball) { downloadedMb, totalMb ->
+                    updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, "Connecting…")
+                    downloadResumableWithRetry(ARCH_ROOTFS_URL, tarball) { downloadedMb, totalMb, resuming ->
+                        val verb = if (resuming) "Resuming" else "Downloading"
                         val detail = if (totalMb > 0) {
-                            "Downloading: $downloadedMb / $totalMb MB"
+                            "$verb: $downloadedMb / $totalMb MB"
                         } else {
-                            "Downloading: $downloadedMb MB"
+                            "$verb: $downloadedMb MB"
                         }
                         updateStep(BootstrapStepId.DOWNLOAD_ROOTFS, StepStatus.RUNNING, detail)
                     }
@@ -186,12 +189,12 @@ class BootstrapManager(
     private fun prootEnv(): MutableMap<String, String> {
         val net = networkInfoProvider.getSnapshot()
         val env = mutableMapOf<String, String>()
-        env["HOME"] = context.filesDir.absolutePath
+        env["HOME"] = "/root"
         env["TMPDIR"] = context.cacheDir.absolutePath
         env["PROOT_TMP_DIR"] = prootTmpDir.absolutePath
         env["PROOT_NO_SECCOMP"] = "1"
         env["LD_LIBRARY_PATH"] = nativeLibDir
-        env["PATH"] = "$nativeLibDir:/system/bin:/system/xbin"
+        env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"
         env["TERM"] = "dumb"
         if (prootLoader.exists()) {
             env["PROOT_LOADER"] = prootLoader.absolutePath
@@ -206,46 +209,94 @@ class BootstrapManager(
         return env
     }
 
-    private fun downloadWithProgress(
+    private suspend fun downloadResumableWithRetry(
         urlString: String,
         dest: File,
-        onProgress: (downloadedMb: Long, totalMb: Long) -> Unit
+        onProgress: (downloadedMb: Long, totalMb: Long, resuming: Boolean) -> Unit
     ) {
+        val partFile = File(dest.parentFile, "${dest.name}.part")
+        var attempt = 0
+        val maxAttempts = 8
+        var lastError: Exception? = null
+
+        while (attempt < maxAttempts) {
+            attempt++
+            try {
+                downloadOnceResumable(urlString, partFile, onProgress)
+                if (dest.exists()) dest.delete()
+                if (!partFile.renameTo(dest)) {
+                    partFile.copyTo(dest, overwrite = true)
+                    partFile.delete()
+                }
+                return
+            } catch (e: IOException) {
+                lastError = e
+                val mb = partFile.length() / (1024L * 1024L)
+                updateStep(
+                    BootstrapStepId.DOWNLOAD_ROOTFS,
+                    StepStatus.RUNNING,
+                    "Network changed — retrying from $mb MB ($attempt/$maxAttempts)…"
+                )
+                delay(2500L)
+            }
+        }
+        throw lastError ?: IOException("Download failed after $maxAttempts attempts")
+    }
+
+    private fun downloadOnceResumable(
+        urlString: String,
+        partFile: File,
+        onProgress: (downloadedMb: Long, totalMb: Long, resuming: Boolean) -> Unit
+    ) {
+        val existingBytes = if (partFile.exists()) partFile.length() else 0L
         var currentUrl = urlString
         var redirects = 0
         var conn: HttpURLConnection
+
         while (true) {
             conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
-                readTimeout = 60_000
+                readTimeout = 45_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "Mozilla/5.0 (compatible; Vessel/1.0)")
+                if (existingBytes > 0L) {
+                    setRequestProperty("Range", "bytes=$existingBytes-")
+                }
             }
             val code = conn.responseCode
             if (code in listOf(301, 302, 303, 307, 308) && redirects < 5) {
                 val next = conn.getHeaderField("Location")
                 conn.disconnect()
-                if (next.isNullOrBlank()) throw IllegalStateException("Empty redirect location")
+                if (next.isNullOrBlank()) throw IOException("Empty redirect location")
                 currentUrl = URL(URL(currentUrl), next).toString()
                 redirects++
                 continue
             }
-            if (code !in 200..299) {
+            if (code == 416) {
+                // Range not satisfiable: file is already complete
                 conn.disconnect()
-                throw IllegalStateException("Download failed (HTTP $code)")
+                return
+            }
+            if (code !in listOf(200, 206)) {
+                conn.disconnect()
+                throw IOException("Download failed (HTTP $code)")
             }
             break
         }
 
+        val isPartial = conn.responseCode == 206
+        val startOffset = if (isPartial) existingBytes else 0L
+        val remainingBytes = conn.contentLengthLong
+        val totalBytes = if (remainingBytes > 0L) startOffset + remainingBytes else -1L
+        val totalMb = if (totalBytes > 0L) totalBytes / (1024L * 1024L) else -1L
+
         try {
-            val totalBytes = conn.contentLengthLong
-            val totalMb = if (totalBytes > 0) totalBytes / (1024L * 1024L) else -1L
-            var downloaded = 0L
+            var downloaded = startOffset
             var lastReportedMb = -1L
             val buffer = ByteArray(64 * 1024)
 
             conn.inputStream.use { input ->
-                FileOutputStream(dest).use { output ->
+                FileOutputStream(partFile, isPartial).use { output ->
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break
@@ -254,10 +305,14 @@ class BootstrapManager(
                         val mb = downloaded / (1024L * 1024L)
                         if (mb != lastReportedMb) {
                             lastReportedMb = mb
-                            onProgress(mb, totalMb)
+                            onProgress(mb, totalMb, isPartial)
                         }
                     }
                 }
+            }
+
+            if (totalBytes > 0L && downloaded < totalBytes) {
+                throw IOException("Connection closed early ($downloaded / $totalBytes bytes)")
             }
         } finally {
             conn.disconnect()
@@ -341,33 +396,34 @@ class BootstrapManager(
     private fun verifyArchLogin() {
         val cmd = listOf(
             prootBin.absolutePath,
+            "--link2symlink",
             "-0",
             "-r", archRootfsDir.absolutePath,
             "-b", "/dev",
             "-b", "/proc",
             "-b", "/sys",
             "-w", "/root",
-            "/usr/bin/env", "-i",
-            "HOME=/root",
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
-            "TERM=dumb",
             "/usr/bin/bash", "-c", "exit 0"
         )
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-        pb.environment().putAll(prootEnv())
+        val env = prootEnv()
+        env.remove("LD_PRELOAD")
+        pb.environment().putAll(env)
         val proc = pb.start()
-        val lastLine = StringBuilder()
+        val lines = mutableListOf<String>()
         BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
             var line = reader.readLine()
             while (line != null) {
-                lastLine.clear()
-                lastLine.append(line)
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty() && !trimmed.contains("--help")) {
+                    lines.add(trimmed)
+                }
                 line = reader.readLine()
             }
         }
         val code = proc.waitFor()
         if (code != 0) {
-            val detail = lastLine.toString().take(120)
+            val detail = lines.take(3).joinToString(" | ").take(240)
             throw IllegalStateException(
                 if (detail.isNotBlank()) "Arch verify failed ($code): $detail"
                 else "Arch verify failed (exit $code)"
@@ -400,6 +456,7 @@ class BootstrapManager(
 
             val cmd = mutableListOf(
                 prootBin.absolutePath,
+                "--link2symlink",
                 "-0",
                 "-r", archRootfsDir.absolutePath,
                 "-b", "/dev",
@@ -415,15 +472,10 @@ class BootstrapManager(
             cmd.addAll(
                 listOf(
                     "-w", "/root",
-                    "/usr/bin/env", "-i",
-                    "HOME=/root",
-                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
-                    "TERM=dumb",
-                    "VESSEL_WIFI_IP=$wifiIp",
-                    "VESSEL_NET_TYPE=${env["VESSEL_NET_TYPE"].orEmpty()}",
-                    "VESSEL_DATA_DIR=/root/data",
                     "/usr/bin/bash",
-                    "/root/core/${coreScriptFile.name}"
+                    "-c",
+                    "export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin TERM=dumb VESSEL_WIFI_IP=\"$wifiIp\" VESSEL_NET_TYPE=\"${env["VESSEL_NET_TYPE"].orEmpty()}\" VESSEL_DATA_DIR=/root/data; exec /usr/bin/bash \"/root/core/${coreScriptFile.name}\" \"\$@\"",
+                    "vessel-core"
                 )
             )
             cmd.addAll(mappedArgs)

@@ -152,6 +152,9 @@ class EngineController(
                 )
             }
         }
+        scope.launch {
+            engineProcess.stopActiveProcess()
+        }
         EngineService.stop(context)
     }
 
