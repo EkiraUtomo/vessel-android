@@ -193,7 +193,6 @@ class BootstrapManager(
         env["TMPDIR"] = context.cacheDir.absolutePath
         env["PROOT_TMP_DIR"] = prootTmpDir.absolutePath
         env["PROOT_NO_SECCOMP"] = "1"
-        env["LD_LIBRARY_PATH"] = nativeLibDir
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"
         env["TERM"] = "dumb"
         if (prootLoader.exists()) {
@@ -393,21 +392,43 @@ class BootstrapManager(
         dest.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
     }
 
+    private fun appendMergedUsrBinds(cmd: MutableList<String>) {
+        val usrLib = File(archRootfsDir, "usr/lib")
+        val usrBin = File(archRootfsDir, "usr/bin")
+        val libLd = File(archRootfsDir, "lib/ld-linux-aarch64.so.1")
+        val usrLibLd = File(archRootfsDir, "usr/lib/ld-linux-aarch64.so.1")
+        if (!libLd.exists() && usrLibLd.exists()) {
+            cmd.add("-b"); cmd.add("${usrLib.absolutePath}:/lib")
+            cmd.add("-b"); cmd.add("${usrLib.absolutePath}:/lib64")
+        }
+        val binSh = File(archRootfsDir, "bin/sh")
+        val usrBinSh = File(archRootfsDir, "usr/bin/sh")
+        if (!binSh.exists() && usrBinSh.exists()) {
+            cmd.add("-b"); cmd.add("${usrBin.absolutePath}:/bin")
+        }
+    }
+
     private fun verifyArchLogin() {
-        val cmd = listOf(
+        val cmd = mutableListOf(
             prootBin.absolutePath,
             "--link2symlink",
             "-0",
             "-r", archRootfsDir.absolutePath,
             "-b", "/dev",
             "-b", "/proc",
-            "-b", "/sys",
-            "-w", "/root",
-            "/usr/bin/bash", "-c", "exit 0"
+            "-b", "/sys"
+        )
+        appendMergedUsrBinds(cmd)
+        cmd.addAll(
+            listOf(
+                "-w", "/root",
+                "/usr/bin/bash", "-c", "exit 0"
+            )
         )
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         val env = prootEnv()
         env.remove("LD_PRELOAD")
+        env.remove("LD_LIBRARY_PATH")
         pb.environment().putAll(env)
         val proc = pb.start()
         val lines = mutableListOf<String>()
@@ -423,11 +444,11 @@ class BootstrapManager(
         }
         val code = proc.waitFor()
         if (code != 0) {
-            val detail = lines.take(3).joinToString(" | ").take(240)
-            throw IllegalStateException(
-                if (detail.isNotBlank()) "Arch verify failed ($code): $detail"
-                else "Arch verify failed (exit $code)"
-            )
+            val diag = "bash=${File(archRootfsDir, "usr/bin/bash").exists()} " +
+                "ld=${File(archRootfsDir, "lib/ld-linux-aarch64.so.1").exists()} " +
+                "usr_ld=${File(archRootfsDir, "usr/lib/ld-linux-aarch64.so.1").exists()}"
+            val detail = (lines.take(2) + diag).joinToString(" | ").take(260)
+            throw IllegalStateException("Arch verify failed ($code): $detail")
         }
     }
 
@@ -465,6 +486,7 @@ class BootstrapManager(
                 "-b", "${coreScriptFile.parentFile?.absolutePath}:/root/core",
                 "-b", "${metricDir.absolutePath}:/tmp/metrics"
             )
+            appendMergedUsrBinds(cmd)
             if (externalBackup != null) {
                 cmd.add("-b")
                 cmd.add("${externalBackup.absolutePath}:/root/data")
