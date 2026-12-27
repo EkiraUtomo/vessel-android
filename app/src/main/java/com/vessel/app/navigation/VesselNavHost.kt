@@ -103,11 +103,52 @@ fun VesselNavHost(
                 bootstrapState = bootstrapState,
                 storageSettings = storageSettings,
                 coreInfo = coreInfo,
+                lastExitCode = cliState.lastExitCode,
+                lastError = cliState.lastError,
                 networkInfoProvider = networkInfoProvider,
+                onCollectDiagnostics = {
+                    bootstrapManager.collectDiagnostics(
+                        lastExitCode = cliState.lastExitCode,
+                        lastError = cliState.lastError
+                    )
+                },
                 onSaveIp = { name, ip -> savedValuesStore.save(name, ip) },
                 onSelectAppStorage = { storageConfig.setAppInternal() },
                 onSelectExternalFolder = { uri -> storageConfig.setExternalFromTreeUri(uri) },
-                onUploadCore = { uri -> coreManager.importFromUri(uri) },
+                onInstallCore = {
+                    val result = bootstrapManager.installCore()
+                    result.onFailure { err ->
+                        engineController.recordError(err.message ?: "Install core failed")
+                    }.onSuccess {
+                        engineController.recordError(null)
+                        coreManager.refresh()
+                    }
+                    result
+                },
+                onUploadCore = { uri ->
+                    if (!bootstrapManager.isArchEnvironmentAvailable()) {
+                        val err = IllegalStateException("Arch rootfs is not ready")
+                        engineController.recordError(err.message)
+                        Result.failure(err)
+                    } else {
+                        coreManager.readBytesFromUri(uri).fold(
+                            onSuccess = { (name, bytes) ->
+                                coreManager.saveUploadedCore(name, bytes)
+                                val installResult = bootstrapManager.installCore(overrideBytes = bytes)
+                                installResult.onFailure { err ->
+                                    engineController.recordError(err.message ?: "Upload install failed")
+                                }.onSuccess {
+                                    engineController.recordError(null)
+                                }
+                                installResult
+                            },
+                            onFailure = { err ->
+                                engineController.recordError(err.message ?: "Unable to read uploaded file")
+                                Result.failure(err)
+                            }
+                        )
+                    }
+                },
                 onOpenSetup = { navController.navigate(Routes.BOOTSTRAP) },
                 onAutoValue = {
                     engineController.resetFetch()

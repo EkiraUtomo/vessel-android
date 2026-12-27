@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.vessel.app.MainActivity
 import com.vessel.app.VesselApplication
@@ -194,17 +195,25 @@ class EngineService : Service() {
     ) {
         val controller = (application as VesselApplication).engineController
         runnerJob = scope.launch {
+            var lastStderrLine: String? = null
+            var launchError: String? = null
             val exitCode = try {
                 val process = engineProcess.start(args)
 
                 val stderrThread = Thread {
                     try {
                         BufferedReader(InputStreamReader(process.errorStream)).use { reader ->
-                            while (reader.readLine() != null) {
-                                // Drop human stderr text
+                            var errLine = reader.readLine()
+                            while (errLine != null) {
+                                Log.w(TAG, "stderr: $errLine")
+                                if (errLine.isNotBlank()) {
+                                    lastStderrLine = errLine.trim()
+                                }
+                                errLine = reader.readLine()
                             }
                         }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Log.w(TAG, "stderr drain error: ${e.message}")
                     }
                 }.apply {
                     isDaemon = true
@@ -224,12 +233,21 @@ class EngineService : Service() {
 
                 stderrThread.join(500)
                 process.waitFor()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                launchError = e.message ?: e.javaClass.simpleName
+                Log.e(TAG, "Long-running engine failed: $launchError", e)
                 -1
             }
 
+            Log.i(TAG, "Long-running engine exited with code=$exitCode")
+            val errorText = when {
+                launchError != null -> launchError
+                exitCode != 0 && !lastStderrLine.isNullOrBlank() -> "exit $exitCode: $lastStderrLine"
+                else -> null
+            }
+
             metricPollerJob?.cancel()
-            controller.onProcessExited(exitCode, profile, isWatch)
+            controller.onProcessExited(exitCode, profile, isWatch, errorText)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -401,6 +419,7 @@ class EngineService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val TAG = "Vessel"
         const val CHANNEL_ID = "vessel_engine_channel"
         const val NOTIFICATION_ID = 1001
 

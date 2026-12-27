@@ -2,6 +2,7 @@ package com.vessel.app.engine
 
 import android.content.Context
 import android.os.Process as AndroidProcess
+import android.util.Log
 import com.vessel.app.data.CoreManager
 import com.vessel.app.model.CliEvent
 import com.vessel.app.model.InstanceMetric
@@ -9,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
@@ -88,8 +90,65 @@ class EngineProcess(
     @Volatile
     private var activeProcess: Process? = null
 
-    fun ensureCoreScriptCopied() {
-        coreManager.ensureAssetFallback()
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    @Volatile
+    var lastExitCode: Int? = null
+        private set
+
+    var onErrorChanged: ((String?) -> Unit)? = null
+
+    private fun recordError(error: String?) {
+        lastError = error
+        onErrorChanged?.invoke(error)
+    }
+
+    fun ensureCoreScriptCopied(): Boolean {
+        val assetBytes = try {
+            context.assets.open(BootstrapManager.CORE_ASSET_PATH).use { it.readBytes() }
+        } catch (_: FileNotFoundException) {
+            val msg = "assets/core/core.sh not found"
+            Log.e(TAG, msg)
+            recordError(msg)
+            return false
+        } catch (e: Exception) {
+            val msg = "Failed to read assets/core/core.sh: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, msg, e)
+            recordError(msg)
+            return false
+        }
+
+        return try {
+            val assetHash = BootstrapManager.sha256Hex(assetBytes)
+            val dest = File(File(context.filesDir, "core"), "core.sh")
+            val installedHash = if (dest.exists() && dest.isFile) {
+                BootstrapManager.sha256Hex(dest.readBytes())
+            } else {
+                null
+            }
+
+            val shouldCopy = installedHash == null || installedHash != assetHash
+            if (shouldCopy) {
+                dest.parentFile?.mkdirs()
+                dest.writeBytes(assetBytes)
+                dest.setExecutable(true)
+                coreManager.recordAssetCopy(assetBytes)
+            }
+
+            Log.i(
+                TAG,
+                "assetHash=$assetHash installedHash=${installedHash ?: "none"} copied=$shouldCopy"
+            )
+            recordError(null)
+            true
+        } catch (e: Exception) {
+            val msg = "Failed to copy core.sh: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, msg, e)
+            recordError(msg)
+            false
+        }
     }
 
     fun clearMetricDir() {
@@ -112,6 +171,8 @@ class EngineProcess(
             args = args
         )
 
+        Log.i(TAG, "Starting engine command: ${command.joinToString(" ")}")
+
         val process = ProcessBuilder(command).apply {
             environment().putAll(env)
         }.redirectErrorStream(false).start()
@@ -126,14 +187,21 @@ class EngineProcess(
     ): Int = withContext(Dispatchers.IO) {
         try {
             val process = start(args)
+            var lastStderrLine: String? = null
             val stderrDrainer = Thread {
                 try {
                     BufferedReader(InputStreamReader(process.errorStream)).use { reader ->
-                        while (reader.readLine() != null) {
-                            // Human text on stderr is dropped
+                        var errLine = reader.readLine()
+                        while (errLine != null) {
+                            Log.w(TAG, "stderr: $errLine")
+                            if (errLine.isNotBlank()) {
+                                lastStderrLine = errLine.trim()
+                            }
+                            errLine = reader.readLine()
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "stderr drain error: ${e.message}")
                 }
             }.apply {
                 isDaemon = true
@@ -153,12 +221,21 @@ class EngineProcess(
 
             stderrDrainer.join(500)
             val code = process.waitFor()
+            lastExitCode = code
+            Log.i(TAG, "Engine one-shot exited with code=$code")
+            if (code != 0 && !lastStderrLine.isNullOrBlank()) {
+                recordError("exit $code: $lastStderrLine")
+            }
             if (activeProcess === process) {
                 activeProcess = null
             }
             code
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             activeProcess = null
+            lastExitCode = -1
+            val msg = "Engine error: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, msg, e)
+            recordError(msg)
             -1
         }
     }
@@ -171,7 +248,6 @@ class EngineProcess(
         val descendants = if (rootPid != null) collectDescendantPids(rootPid) else emptyList()
         val allPids = if (rootPid != null) descendants.reversed() + rootPid else emptyList()
 
-        // 1. SIGTERM all descendants and parent
         for (pid in allPids) {
             try {
                 AndroidProcess.sendSignal(pid, 15)
@@ -183,14 +259,12 @@ class EngineProcess(
         } catch (_: Exception) {
         }
 
-        // 2. Wait up to 1.5s for clean exit
         val exited = try {
             process.waitFor(1500, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
             false
         }
 
-        // 3. SIGKILL any surviving descendants and parent
         if (!exited || allPids.any { isPidAlive(it) }) {
             val survivors = if (rootPid != null) (collectDescendantPids(rootPid) + allPids).distinct() else emptyList()
             for (pid in survivors.reversed()) {
@@ -236,7 +310,6 @@ class EngineProcess(
 
     private fun readChildPids(parentPid: Int): List<Int> {
         val children = mutableSetOf<Int>()
-        // Fast path via /proc/<pid>/task/<tid>/children
         try {
             val taskDir = File("/proc/$parentPid/task")
             taskDir.listFiles()?.forEach { tidDir ->
@@ -251,7 +324,6 @@ class EngineProcess(
         }
         if (children.isNotEmpty()) return children.toList()
 
-        // Fallback scanning /proc/*/stat for matching ppid
         try {
             val procDir = File("/proc")
             procDir.listFiles()?.forEach { entry ->
@@ -322,5 +394,9 @@ class EngineProcess(
             elapsedSeconds = elapsedSeconds,
             instanceMetrics = rows
         )
+    }
+
+    companion object {
+        const val TAG = "Vessel"
     }
 }

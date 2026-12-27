@@ -1,13 +1,17 @@
 package com.vessel.app.engine
 
 import android.content.Context
+import android.os.Build
 import android.system.Os
+import android.util.Log
 import com.vessel.app.data.NetworkInfoProvider
 import com.vessel.app.data.StorageConfig
 import com.vessel.app.data.StorageMode
 import com.vessel.app.model.BootstrapState
 import com.vessel.app.model.BootstrapStepId
+import com.vessel.app.model.CoreInstallResult
 import com.vessel.app.model.StepStatus
+import com.vessel.app.model.VesselDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,11 +24,13 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 class BootstrapManager(
     private val context: Context,
@@ -49,6 +55,15 @@ class BootstrapManager(
 
     val archRootfsDir: File
         get() = storageConfig.rootfsDir()
+
+    val rootfsRootDir: File
+        get() = File(archRootfsDir, "root")
+
+    val rootfsCoreFile: File
+        get() = File(rootfsRootDir, "core.sh")
+
+    val rootfsWrappedCoreFile: File
+        get() = File(rootfsRootDir, "core_wrapped.sh")
 
     private val markerFile: File
         get() = File(File(context.filesDir, ".vessel"), "bootstrap_ready")
@@ -78,9 +93,159 @@ class BootstrapManager(
         return libLd.exists() || usrLibLd.exists()
     }
 
+    fun isProotReady(): Boolean {
+        return prootBin.exists() && prootLoader.exists()
+    }
+
     fun isArchEnvironmentAvailable(): Boolean {
         val archBash = File(archRootfsDir, "usr/bin/bash")
         return prootBin.exists() && archBash.exists() && hasGuestDynamicLinker()
+    }
+
+    @Synchronized
+    fun installCore(overrideBytes: ByteArray? = null): Result<CoreInstallResult> {
+        return try {
+            if (!isArchEnvironmentAvailable()) {
+                val msg = "Arch rootfs is not ready"
+                Log.e(TAG, "installCore failed: $msg")
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            val bytes = overrideBytes ?: try {
+                context.assets.open(CORE_ASSET_PATH).use { it.readBytes() }
+            } catch (_: FileNotFoundException) {
+                val msg = "assets/core/core.sh not found"
+                Log.e(TAG, "installCore failed: $msg")
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            if (bytes.isEmpty()) {
+                val msg = "Core script bytes are empty"
+                Log.e(TAG, "installCore failed: $msg")
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            val rootDir = rootfsRootDir
+            if (!rootDir.exists() && !rootDir.mkdirs()) {
+                val msg = "Failed to create ${rootDir.absolutePath}"
+                Log.e(TAG, "installCore failed: $msg")
+                return Result.failure(IOException(msg))
+            }
+
+            // Always overwrite <rootfs>/root/core.sh unconditionally
+            val coreFile = rootfsCoreFile
+            coreFile.writeBytes(bytes)
+
+            // Always rewrite <rootfs>/root/core_wrapped.sh unconditionally
+            val wrappedFile = rootfsWrappedCoreFile
+            wrappedFile.writeText(buildWrapperScript())
+
+            // chmod 700 both files
+            chmod700(coreFile)
+            chmod700(wrappedFile)
+
+            val sha256 = sha256Hex(bytes)
+            val lineCount = countLines(bytes)
+
+            Log.i(
+                TAG,
+                "installCore ok hash=${sha256.take(12)} lines=$lineCount core=${coreFile.absolutePath}"
+            )
+
+            Result.success(
+                CoreInstallResult(
+                    sha256 = sha256,
+                    lineCount = lineCount,
+                    corePath = coreFile.absolutePath,
+                    wrappedPath = wrappedFile.absolutePath
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "installCore exception: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    fun collectDiagnostics(
+        lastExitCode: Int?,
+        lastError: String?
+    ): VesselDiagnostics {
+        val (versionName, versionCode) = readAppVersion()
+
+        val assetBytes = try {
+            context.assets.open(CORE_ASSET_PATH).use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        }
+        val assetHash = assetBytes?.let { sha256Hex(it).take(12) }
+        val assetLines = assetBytes?.let { countLines(it) }
+
+        val installedBytes = try {
+            val f = rootfsCoreFile
+            if (f.exists() && f.isFile) f.readBytes() else null
+        } catch (_: Exception) {
+            null
+        }
+        val installedHash = installedBytes?.let { sha256Hex(it).take(12) }
+        val installedLines = installedBytes?.let { countLines(it) }
+
+        val hashesMatch = assetHash != null && installedHash != null && assetHash == installedHash
+
+        return VesselDiagnostics(
+            versionName = versionName,
+            versionCode = versionCode,
+            assetHashPrefix = assetHash,
+            assetLineCount = assetLines,
+            installedHashPrefix = installedHash,
+            installedLineCount = installedLines,
+            hashesMatch = hashesMatch,
+            bootstrapReady = isReady,
+            prootReady = isProotReady(),
+            archRootfsReady = isArchEnvironmentAvailable(),
+            lastExitCode = lastExitCode,
+            lastError = lastError
+        )
+    }
+
+    private fun readAppVersion(): Pair<String, Long> {
+        return try {
+            val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+            val name = pkgInfo.versionName ?: "unknown"
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+            name to code
+        } catch (_: Exception) {
+            "unknown" to -1L
+        }
+    }
+
+    private fun buildWrapperScript(): String {
+        return buildString {
+            append("#!/usr/bin/bash\n")
+            append("set -u\n")
+            append("export HOME=/root\n")
+            append("export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin\n")
+            append("export TERM=dumb\n")
+            append("exec /usr/bin/bash /root/core.sh \"\$@\"\n")
+        }
+    }
+
+    private fun chmod700(file: File) {
+        try {
+            Os.chmod(file.absolutePath, 0b111000000)
+        } catch (e: Exception) {
+            Log.w(TAG, "Os.chmod 700 failed for ${file.absolutePath}: ${e.message}")
+            file.setReadable(false, false)
+            file.setWritable(false, false)
+            file.setExecutable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(true, true)
+            file.setExecutable(true, true)
+        }
     }
 
     suspend fun runSetup() = withContext(Dispatchers.IO) {
@@ -97,7 +262,7 @@ class BootstrapManager(
             // Step 1: Verify native proot runtime in nativeLibraryDir (SELinux executable)
             updateStep(BootstrapStepId.VERIFY_PROOT, StepStatus.RUNNING, "Checking native proot…")
             ensureDirs()
-            if (!prootBin.exists() || !prootLoader.exists()) {
+            if (!isProotReady()) {
                 throw IllegalStateException("Native proot runtime missing in app libraries")
             }
             updateStep(BootstrapStepId.VERIFY_PROOT, StepStatus.DONE, "proot runtime ready")
@@ -168,6 +333,7 @@ class BootstrapManager(
             }
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: "Setup failed"
+            Log.e(TAG, "Bootstrap failed: $msg", e)
             _state.update { current ->
                 val updatedSteps = current.steps.map { step ->
                     if (step.status == StepStatus.RUNNING) step.copy(status = StepStatus.FAILED, detail = msg)
@@ -278,7 +444,6 @@ class BootstrapManager(
                 continue
             }
             if (code == 416) {
-                // Range not satisfiable: file is already complete
                 conn.disconnect()
                 return
             }
@@ -478,6 +643,7 @@ class BootstrapManager(
     ): Pair<List<String>, Map<String, String>> {
         val env = prootEnv()
         val wifiIp = env["VESSEL_WIFI_IP"].orEmpty()
+        val netType = env["VESSEL_NET_TYPE"].orEmpty()
         val externalBackup = storageConfig.backupDir()
 
         if (isArchEnvironmentAvailable()) {
@@ -494,6 +660,13 @@ class BootstrapManager(
                 }
             }
 
+            val useInstalledWrapped = rootfsWrappedCoreFile.exists() && rootfsCoreFile.exists()
+            val targetScriptPath = if (useInstalledWrapped) {
+                "/root/core_wrapped.sh"
+            } else {
+                "/root/core/${coreScriptFile.name}"
+            }
+
             val cmd = mutableListOf(
                 prootBin.absolutePath,
                 "--link2symlink",
@@ -502,9 +675,12 @@ class BootstrapManager(
                 "-b", "/dev",
                 "-b", "/proc",
                 "-b", "/sys",
-                "-b", "${coreScriptFile.parentFile?.absolutePath}:/root/core",
                 "-b", "${metricDir.absolutePath}:/tmp/metrics"
             )
+            if (!useInstalledWrapped) {
+                cmd.add("-b")
+                cmd.add("${coreScriptFile.parentFile?.absolutePath}:/root/core")
+            }
             appendMergedUsrBinds(cmd)
             if (externalBackup != null) {
                 cmd.add("-b")
@@ -515,11 +691,13 @@ class BootstrapManager(
                     "-w", "/root",
                     "/usr/bin/bash",
                     "-c",
-                    "export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin TERM=dumb VESSEL_WIFI_IP=\"$wifiIp\" VESSEL_NET_TYPE=\"${env["VESSEL_NET_TYPE"].orEmpty()}\" VESSEL_DATA_DIR=/root/data; exec /usr/bin/bash \"/root/core/${coreScriptFile.name}\" \"\$@\"",
+                    "export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin TERM=dumb VESSEL_WIFI_IP=\"$wifiIp\" VESSEL_NET_TYPE=\"$netType\" VESSEL_DATA_DIR=/root/data; exec /usr/bin/bash \"$targetScriptPath\" \"\$@\"",
                     "vessel-core"
                 )
             )
             cmd.addAll(mappedArgs)
+            env.remove("LD_PRELOAD")
+            env.remove("LD_LIBRARY_PATH")
             return cmd to env
         }
 
@@ -547,7 +725,27 @@ class BootstrapManager(
     }
 
     companion object {
+        const val TAG = "Vessel"
+        const val CORE_ASSET_PATH = "core/core.sh"
         private const val ARCH_ROOTFS_URL =
             "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
+
+        fun sha256Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                sb.append(String.format("%02x", b))
+            }
+            return sb.toString()
+        }
+
+        fun countLines(bytes: ByteArray): Int {
+            if (bytes.isEmpty()) return 0
+            var count = 0
+            for (b in bytes) {
+                if (b == '\n'.code.toByte()) count++
+            }
+            return if (bytes.last() == '\n'.code.toByte()) count else count + 1
+        }
     }
 }

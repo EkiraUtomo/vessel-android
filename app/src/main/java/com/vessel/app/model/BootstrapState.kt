@@ -56,5 +56,32 @@ data class CoreFileInfo(
     val fileName: String = "",
     val sizeBytes: Long = 0L,
     val updatedAt: String = "",
-    val source: String = ""
+    val source: String = "",
+    val sha256Prefix: String = "",
+    val lineCount: Int = 0
+)
+
+data class CoreInstallResult(
+    val sha256: String,
+    val lineCount: Int,
+    val corePath: String,
+    val wrappedPath: String
+) {
+    val hashPrefix: String
+        get() = sha256.take(12)
+}
+
+data class VesselDiagnostics(
+    val versionName: String,
+    val versionCode: Long,
+    val assetHashPrefix: String?,
+    val assetLineCount: Int?,
+    val installedHashPrefix: String?,
+    val installedLineCount: Int?,
+    val hashesMatch: Boolean,
+    val bootstrapReady: Boolean,
+    val prootReady: Boolean,
+    val archRootfsReady: Boolean,
+    val lastExitCode: Int?,
+    val lastError: String?
 )

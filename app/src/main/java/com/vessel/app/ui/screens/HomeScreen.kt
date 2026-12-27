@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -44,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -53,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +76,8 @@ import com.vessel.app.data.StorageMode
 import com.vessel.app.data.StorageSettings
 import com.vessel.app.model.BootstrapState
 import com.vessel.app.model.CoreFileInfo
+import com.vessel.app.model.CoreInstallResult
+import com.vessel.app.model.VesselDiagnostics
 import com.vessel.app.ui.components.StatusDot
 import com.vessel.app.ui.components.rememberPulseAlpha
 import kotlinx.coroutines.launch
@@ -83,11 +88,15 @@ fun HomeScreen(
     bootstrapState: BootstrapState,
     storageSettings: StorageSettings,
     coreInfo: CoreFileInfo,
+    lastExitCode: Int?,
+    lastError: String?,
     networkInfoProvider: NetworkInfoProvider,
+    onCollectDiagnostics: () -> VesselDiagnostics,
     onSaveIp: (name: String, ip: String) -> Boolean,
     onSelectAppStorage: () -> Unit,
     onSelectExternalFolder: (Uri) -> Result<StorageSettings>,
-    onUploadCore: (Uri) -> Result<CoreFileInfo>,
+    onInstallCore: () -> Result<CoreInstallResult>,
+    onUploadCore: (Uri) -> Result<CoreInstallResult>,
     onOpenSetup: () -> Unit,
     onAutoValue: () -> Unit,
     onUseSaved: () -> Unit,
@@ -100,17 +109,25 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val pulseAlpha = rememberPulseAlpha()
     var netSnapshot by remember { mutableStateOf(networkInfoProvider.getSnapshot()) }
+    var diagnostics by remember { mutableStateOf(onCollectDiagnostics()) }
     var showSaveIpDialog by remember { mutableStateOf(false) }
     var saveIpName by remember { mutableStateOf("Wi-Fi") }
+
+    LaunchedEffect(lastExitCode, lastError, bootstrapState.isComplete) {
+        diagnostics = onCollectDiagnostics()
+    }
 
     val corePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             val result = onUploadCore(uri)
+            diagnostics = onCollectDiagnostics()
             scope.launch {
-                result.onSuccess { info ->
-                    snackbarHostState.showSnackbar("Core uploaded: ${info.fileName}")
+                result.onSuccess { res ->
+                    snackbarHostState.showSnackbar(
+                        "Core uploaded: ${res.hashPrefix} (${res.lineCount} lines)"
+                    )
                 }.onFailure { err ->
                     snackbarHostState.showSnackbar(err.message ?: "Upload failed")
                 }
@@ -123,6 +140,7 @@ fun HomeScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             val result = onSelectExternalFolder(uri)
+            diagnostics = onCollectDiagnostics()
             scope.launch {
                 result.onSuccess { s ->
                     snackbarHostState.showSnackbar("Storage: ${s.externalPath}")
@@ -200,7 +218,7 @@ fun HomeScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Premium Environment + Network + Core Hero Card
+            // Environment + Network + Core Hero Card
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -322,43 +340,80 @@ fun HomeScreen(
 
                     HorizontalDivider()
 
-                    // Core upload row
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    // Core install & upload controls
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column {
                             Text(
                                 text = "Core",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = if (coreInfo.installed) coreInfo.fileName else "No core uploaded",
+                                text = if (coreInfo.installed) {
+                                    "${coreInfo.fileName} (${coreInfo.sha256Prefix.ifBlank { "—" }})"
+                                } else {
+                                    "No core copied yet"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontFamily = if (coreInfo.installed) FontFamily.Monospace else FontFamily.Default,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        FilledTonalButton(
-                            onClick = { corePickerLauncher.launch(arrayOf("*/*")) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.UploadFile,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Upload core")
+                            FilledTonalButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val result = onInstallCore()
+                                    diagnostics = onCollectDiagnostics()
+                                    scope.launch {
+                                        result.onSuccess { res ->
+                                            snackbarHostState.showSnackbar(
+                                                "Core installed: ${res.hashPrefix} (${res.lineCount} lines)"
+                                            )
+                                        }.onFailure { err ->
+                                            snackbarHostState.showSnackbar(
+                                                err.message ?: "Install core failed"
+                                            )
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.InstallMobile,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Install Core")
+                            }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { corePickerLauncher.launch(arrayOf("*/*")) }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.UploadFile,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Upload Core")
+                            }
                         }
                     }
                 }
             }
 
-            // Polished 6-action menu
+            // Compact Diagnostics card
+            DiagnosticsCard(
+                diagnostics = diagnostics,
+                onRefresh = { diagnostics = onCollectDiagnostics() }
+            )
+
+            // 6-action menu
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -461,6 +516,139 @@ fun HomeScreen(
         }
     }
 }
+
+@Composable
+private fun DiagnosticsCard(
+    diagnostics: VesselDiagnostics,
+    onRefresh: () -> Unit
+) {
+    val matchLabel = when {
+        diagnostics.assetHashPrefix == null -> "ASSET MISSING"
+        diagnostics.installedHashPrefix == null -> "NOT INSTALLED"
+        diagnostics.hashesMatch -> "MATCH"
+        else -> "MISMATCH"
+    }
+    val matchBg = when {
+        diagnostics.hashesMatch -> Color(0xFF2E7D32).copy(alpha = 0.14f)
+        else -> MaterialTheme.colorScheme.errorContainer
+    }
+    val matchFg = when {
+        diagnostics.hashesMatch -> Color(0xFF2E7D32)
+        else -> MaterialTheme.colorScheme.onErrorContainer
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Diagnostics",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = matchBg
+                    ) {
+                        Text(
+                            text = matchLabel,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = matchFg
+                        )
+                    }
+                }
+                TextButton(onClick = onRefresh) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Refresh")
+                }
+            }
+
+            DiagRow("Version", "${diagnostics.versionName} (${diagnostics.versionCode})")
+            DiagRow(
+                "Asset core",
+                if (diagnostics.assetHashPrefix != null) {
+                    "${diagnostics.assetHashPrefix} · ${diagnostics.assetLineCount ?: 0} lines"
+                } else {
+                    "assets/core/core.sh not found"
+                }
+            )
+            DiagRow(
+                "Rootfs core",
+                if (diagnostics.installedHashPrefix != null) {
+                    "${diagnostics.installedHashPrefix} · ${diagnostics.installedLineCount ?: 0} lines"
+                } else {
+                    "not installed"
+                }
+            )
+            DiagRow(
+                "Flags",
+                "bootstrap=${boolLabel(diagnostics.bootstrapReady)}  proot=${boolLabel(diagnostics.prootReady)}  arch=${boolLabel(diagnostics.archRootfsReady)}"
+            )
+            DiagRow(
+                "Last exit",
+                diagnostics.lastExitCode?.toString() ?: "—"
+            )
+            if (!diagnostics.lastError.isNullOrBlank()) {
+                Text(
+                    text = diagnostics.lastError,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+private fun boolLabel(flag: Boolean): String = if (flag) "yes" else "no"
 
 @Composable
 private fun MenuRow(

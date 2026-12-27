@@ -35,6 +35,13 @@ class EngineController(
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
+    init {
+        engineProcess.onErrorChanged = { err ->
+            _state.update { it.copy(lastError = err) }
+        }
+        engineProcess.ensureCoreScriptCopied()
+    }
+
     fun startFetch() {
         _state.update {
             it.copy(
@@ -56,9 +63,12 @@ class EngineController(
                 _state.update {
                     it.copy(
                         fetch = FetchState(phase = FetchPhase.FAILED, errorReason = "exit $exitCode"),
-                        lastExitCode = exitCode
+                        lastExitCode = exitCode,
+                        lastError = engineProcess.lastError ?: "exit $exitCode"
                     )
                 }
+            } else {
+                _state.update { it.copy(lastExitCode = exitCode) }
             }
         }
     }
@@ -95,9 +105,12 @@ class EngineController(
                 _state.update {
                     it.copy(
                         resolve = it.resolve.copy(phase = ResolvePhase.FAILED),
-                        lastExitCode = exitCode
+                        lastExitCode = exitCode,
+                        lastError = engineProcess.lastError ?: "exit $exitCode"
                     )
                 }
+            } else {
+                _state.update { it.copy(lastExitCode = exitCode) }
             }
         }
     }
@@ -116,6 +129,10 @@ class EngineController(
 
     fun resetResolve() {
         _state.update { it.copy(resolve = ResolveState()) }
+    }
+
+    fun recordError(message: String?) {
+        _state.update { it.copy(lastError = message) }
     }
 
     fun launchRun(target: String, instances: Int, profile: SessionProfile) {
@@ -215,7 +232,12 @@ class EngineController(
         }
     }
 
-    fun onProcessExited(exitCode: Int, profile: SessionProfile?, isWatch: Boolean) {
+    fun onProcessExited(
+        exitCode: Int,
+        profile: SessionProfile?,
+        isWatch: Boolean,
+        errorText: String? = null
+    ) {
         _state.update { state ->
             val needsElevationHint = exitCode != 0 && profile != null && profile.id >= 3
             val updatedWatcher = if (isWatch) {
@@ -237,6 +259,7 @@ class EngineController(
             }
             state.copy(
                 lastExitCode = exitCode,
+                lastError = errorText ?: state.lastError,
                 watcher = updatedWatcher,
                 session = updatedSession,
                 activeCommand = null
@@ -251,9 +274,9 @@ class EngineController(
             } else {
                 state.copy(
                     session = state.session.copy(
-                        total = maxOf(state.session.total, polled.total),
-                        rate = if (polled.rate > 0.0) polled.rate else state.session.rate,
-                        elapsedSeconds = maxOf(state.session.elapsedSeconds, polled.elapsedSeconds),
+                        total = polled.total,
+                        rate = polled.rate,
+                        elapsedSeconds = polled.elapsedSeconds,
                         instanceMetrics = polled.instanceMetrics
                     )
                 )

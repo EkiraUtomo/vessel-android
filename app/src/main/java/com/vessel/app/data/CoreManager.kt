@@ -3,6 +3,7 @@ package com.vessel.app.data
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.vessel.app.engine.BootstrapManager
 import com.vessel.app.model.CoreFileInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,7 +28,6 @@ class CoreManager(private val context: Context) {
     val info: StateFlow<CoreFileInfo> = _info.asStateFlow()
 
     init {
-        ensureAssetFallback()
         refresh()
     }
 
@@ -37,26 +37,14 @@ class CoreManager(private val context: Context) {
     }
 
     @Synchronized
-    fun ensureAssetFallback() {
-        if (!coreDir.exists()) coreDir.mkdirs()
-        if (coreScriptFile.exists() && coreScriptFile.length() > 0L) return
-
-        try {
-            val rawBytes = context.assets.open("core/core.sh").use { it.readBytes() }
-            val normalized = normalizeLineEndings(rawBytes)
-            coreScriptFile.writeBytes(normalized)
-            coreScriptFile.setExecutable(true)
-            saveMetadata("core.sh", coreScriptFile.length(), "assets")
-            _info.value = loadInfo()
-        } catch (_: Exception) {
-            // No bundled asset; user can upload core.sh directly from UI
-        }
+    fun recordAssetCopy(bytes: ByteArray) {
+        saveMetadata("core.sh", bytes.size.toLong(), "assets")
+        _info.value = loadInfo()
     }
 
     @Synchronized
-    fun importFromUri(uri: Uri): Result<CoreFileInfo> {
+    fun readBytesFromUri(uri: Uri): Result<Pair<String, ByteArray>> {
         return try {
-            if (!coreDir.exists()) coreDir.mkdirs()
             val displayName = resolveDisplayName(uri) ?: "core.sh"
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: return Result.failure(IllegalStateException("Unable to read selected file"))
@@ -65,8 +53,17 @@ class CoreManager(private val context: Context) {
                 return Result.failure(IllegalStateException("Selected file is empty"))
             }
 
-            val normalized = normalizeLineEndings(bytes)
-            coreScriptFile.writeBytes(normalized)
+            Result.success(displayName to bytes)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    @Synchronized
+    fun saveUploadedCore(displayName: String, bytes: ByteArray): Result<CoreFileInfo> {
+        return try {
+            if (!coreDir.exists()) coreDir.mkdirs()
+            coreScriptFile.writeBytes(bytes)
             coreScriptFile.setExecutable(true)
 
             saveMetadata(displayName, coreScriptFile.length(), "upload")
@@ -76,11 +73,6 @@ class CoreManager(private val context: Context) {
         } catch (e: Exception) {
             Result.failure(e)
         }
-    }
-
-    private fun normalizeLineEndings(input: ByteArray): ByteArray {
-        val text = input.toString(Charsets.UTF_8)
-        return text.replace("\r\n", "\n").replace("\r", "\n").toByteArray(Charsets.UTF_8)
     }
 
     private fun resolveDisplayName(uri: Uri): String? {
@@ -111,12 +103,21 @@ class CoreManager(private val context: Context) {
     private fun loadInfo(): CoreFileInfo {
         val exists = coreScriptFile.exists() && coreScriptFile.length() > 0L
         if (!exists) return CoreFileInfo(installed = false)
+        val bytes = try {
+            coreScriptFile.readBytes()
+        } catch (_: Exception) {
+            null
+        }
+        val hashPrefix = bytes?.let { BootstrapManager.sha256Hex(it).take(12) }.orEmpty()
+        val lines = bytes?.let { BootstrapManager.countLines(it) } ?: 0
         return CoreFileInfo(
             installed = true,
             fileName = prefs.getString(KEY_NAME, "core.sh") ?: "core.sh",
             sizeBytes = coreScriptFile.length(),
             updatedAt = prefs.getString(KEY_UPDATED, "") ?: "",
-            source = prefs.getString(KEY_SOURCE, "upload") ?: "upload"
+            source = prefs.getString(KEY_SOURCE, "upload") ?: "upload",
+            sha256Prefix = hashPrefix,
+            lineCount = lines
         )
     }
 

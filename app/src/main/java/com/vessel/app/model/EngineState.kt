@@ -126,5 +126,6 @@ data class CliState(
     val watcher: WatcherState = WatcherState(),
     val session: SessionState = SessionState(),
     val lastExitCode: Int? = null,
+    val lastError: String? = null,
     val activeCommand: String? = null
 )
